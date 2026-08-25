@@ -1,26 +1,49 @@
-import type { AppendResult, Offset, StreamStore } from "durable-cf-streams";
+import type {
+  AppendResult,
+  HeadResult,
+  Offset,
+  SqlAppendOptions,
+  SqlAppendResult,
+  SqlGetResult,
+  SqlHeadResult,
+  SqlStreamStore,
+  StreamIncarnation,
+  StreamStore,
+} from "durable-cf-streams";
 import {
   CACHE_CONTROL_HEADER,
   DEFAULT_CONTENT_TYPE,
   encodeSSEData,
+  formatSSEControl,
+  generateResponseCursor,
   HEAD_CACHE_CONTROL_VALUE,
+  InvalidIncarnationError,
+  InvalidProducerError,
   isSSETextCompatibleContentType,
   isStreamError,
   isValidOffset,
   normalizeContentType,
   normalizeOffset,
+  PRODUCER_ATTEMPT_ID_HEADER,
   PRODUCER_EPOCH_HEADER,
+  PRODUCER_RETRY_METADATA_HEADER,
   PRODUCER_SEQ_HEADER,
+  PRODUCER_SUBMISSION_ID_HEADER,
   PROTOCOL_SECURITY_HEADERS,
   parseProducerHeaders,
   RESERVED_CONTROL_PATH_SEGMENT,
   STREAM_CLOSED_HEADER,
+  STREAM_CURSOR_HEADER,
   STREAM_EXPIRES_AT_HEADER,
   STREAM_FORK_OFFSET_HEADER,
   STREAM_FORK_SUB_OFFSET_HEADER,
   STREAM_FORKED_FROM_HEADER,
+  STREAM_IF_INCARNATION_HEADER,
+  STREAM_INCARNATION_HEADER,
   STREAM_OFFSET_HEADER,
   STREAM_TTL_HEADER,
+  STREAM_UP_TO_DATE_HEADER,
+  StreamIncarnationSchema,
   streamErrorHeaders,
   streamErrorStatus,
   TAIL_OFFSET_QUERY_VALUE,
@@ -336,8 +359,12 @@ export type ResolvedOffsetResult =
   | { ok: true; offset: Offset | undefined; isTail: boolean }
   | { ok: false; error: Response };
 
+type StreamHeadReader = {
+  head(path: string): Promise<HeadResult | SqlHeadResult | null>;
+};
+
 export async function resolveReadOffset(
-  store: StreamStore,
+  store: StreamHeadReader,
   path: string,
   parsed: Extract<OffsetParseResult, { ok: true }>
 ): Promise<ResolvedOffsetResult> {
@@ -361,7 +388,7 @@ export type SSEEncodingResult =
   | { ok: false; error: Response };
 
 export async function resolveSSEEncoding(
-  store: StreamStore,
+  store: StreamHeadReader,
   path: string
 ): Promise<SSEEncodingResult> {
   const head = await store.head(path);
@@ -394,7 +421,7 @@ export type ReadRequestResult =
   | { ok: false; error: Response };
 
 export async function resolveReadRequest(
-  store: StreamStore,
+  store: StreamHeadReader,
   path: string,
   url: URL,
   request: Request
@@ -440,8 +467,30 @@ type SSELoopState = {
   currentOffset: Offset;
 };
 
+type SqlSSELoopState = SSELoopState & {
+  expectedIncarnation?: StreamIncarnation;
+};
+
 export type SendSSEControl = (offset: Offset, closed?: boolean) => void;
+export type SendSqlSSEControl = (
+  offset: Offset,
+  incarnation: StreamIncarnation | undefined,
+  closed?: boolean,
+  upToDate?: boolean
+) => void;
 export type SendSSEData = (data: Uint8Array, contentType: string) => void;
+
+export function createSqlSSEControlSender(
+  sse: ReturnType<typeof createSSEWriter>,
+  clientCursor: string | undefined
+): SendSqlSSEControl {
+  return (nextOffset, incarnation, closed = false, upToDate = true) => {
+    sse.send(
+      "control",
+      formatSSEControl(clientCursor, nextOffset, incarnation, closed, upToDate)
+    );
+  };
+}
 
 export async function sendSSESnapshot(
   store: StreamStore,
@@ -505,8 +554,126 @@ export async function pumpSSEStream(
   }
 }
 
+const sendSqlSSESnapshot = async (
+  store: SqlStreamStore,
+  path: string,
+  state: SqlSSELoopState,
+  sendControl: SendSqlSSEControl,
+  sendData: SendSSEData
+): Promise<boolean> => {
+  const result = await store.get(path, {
+    offset: state.currentOffset,
+    expectedIncarnation: state.expectedIncarnation,
+    renewTtl: false,
+  });
+
+  if (result.messages.length > 0) {
+    sendData(store.formatResponse(path, result.messages), result.contentType);
+    state.currentOffset = result.nextOffset;
+  }
+
+  sendControl(
+    state.currentOffset,
+    result.incarnation,
+    result.closed,
+    result.upToDate
+  );
+  return result.closed;
+};
+
+const sendSqlSSETimeoutControl = async (
+  store: SqlStreamStore,
+  path: string,
+  state: SqlSSELoopState,
+  sendControl: SendSqlSSEControl
+): Promise<boolean> => {
+  const current = await store.get(path, {
+    offset: state.currentOffset,
+    expectedIncarnation: state.expectedIncarnation,
+    renewTtl: false,
+  });
+  sendControl(
+    current.nextOffset,
+    current.incarnation,
+    current.closed,
+    current.upToDate
+  );
+  return current.closed;
+};
+
+export async function pumpSqlSSEStream(
+  store: SqlStreamStore,
+  path: string,
+  state: SqlSSELoopState & { cancelled: boolean },
+  timeoutMs: number,
+  sendControl: SendSqlSSEControl,
+  sendData: SendSSEData
+): Promise<void> {
+  if (!(await store.has(path))) {
+    throw new Error("Stream not found");
+  }
+
+  if (await sendSqlSSESnapshot(store, path, state, sendControl, sendData)) {
+    return;
+  }
+
+  while (!state.cancelled) {
+    if (!(await store.has(path))) {
+      throw new Error("Stream not found");
+    }
+
+    const wait = await store.waitForData(path, state.currentOffset, timeoutMs, {
+      expectedIncarnation: state.expectedIncarnation,
+      renewTtl: false,
+    });
+    const closed = wait.timedOut
+      ? await sendSqlSSETimeoutControl(store, path, state, sendControl)
+      : await sendSqlSSESnapshot(store, path, state, sendControl, sendData);
+
+    if (closed) {
+      return;
+    }
+  }
+}
+
 export function parseProducerOptions(request: Request) {
   return parseProducerHeaders(request.headers);
+}
+
+export function parseProducerRetryIdentity(
+  request: Request
+): Pick<SqlAppendOptions, "producerRetryMetadata" | "submission"> {
+  const metadata = request.headers.get(PRODUCER_RETRY_METADATA_HEADER);
+  const submissionId = request.headers.get(PRODUCER_SUBMISSION_ID_HEADER);
+  const attemptId = request.headers.get(PRODUCER_ATTEMPT_ID_HEADER);
+  if (metadata !== null && (submissionId !== null || attemptId !== null)) {
+    throw new InvalidProducerError(
+      "Producer-Retry-Metadata cannot be mixed with Producer-Submission-Id or Producer-Attempt-Id"
+    );
+  }
+  if (submissionId === null && attemptId === null) {
+    return metadata === null ? {} : { producerRetryMetadata: metadata };
+  }
+  if (submissionId === null || attemptId === null) {
+    throw new InvalidProducerError(
+      "Producer-Submission-Id and Producer-Attempt-Id must be provided together"
+    );
+  }
+  return { submission: { submissionId, attemptId } };
+}
+
+export function parseExpectedIncarnation(
+  request: Request
+): StreamIncarnation | undefined {
+  const value = request.headers.get(STREAM_IF_INCARNATION_HEADER);
+  if (value === null) {
+    return;
+  }
+  try {
+    return StreamIncarnationSchema.make(value);
+  } catch {
+    throw new InvalidIncarnationError(value);
+  }
 }
 
 export function isStreamClosedRequest(request: Request): boolean {
@@ -518,11 +685,15 @@ export function streamClosedHeaders(closed: boolean | undefined): HeadersInit {
 }
 
 export function streamMetadataHeaders(result: {
+  readonly incarnation?: StreamIncarnation;
   readonly closed?: boolean;
   readonly ttlSeconds?: number;
   readonly expiresAt?: string;
 }): HeadersInit {
   return {
+    ...(result.incarnation === undefined
+      ? {}
+      : { [STREAM_INCARNATION_HEADER]: result.incarnation }),
     ...streamClosedHeaders(result.closed),
     ...(result.ttlSeconds === undefined
       ? {}
@@ -533,10 +704,95 @@ export function streamMetadataHeaders(result: {
   };
 }
 
-export function appendResponse(result: AppendResult): Response {
+type LongPollReadResult = SqlGetResult;
+
+const longPollHeaders = (
+  result: LongPollReadResult,
+  clientCursor: string | undefined
+): HeadersInit => ({
+  ETag: result.etag,
+  [STREAM_OFFSET_HEADER]: result.nextOffset,
+  [STREAM_CURSOR_HEADER]: generateResponseCursor(clientCursor),
+  [STREAM_UP_TO_DATE_HEADER]: result.upToDate ? "true" : "false",
+  ...streamMetadataHeaders(result),
+});
+
+const longPollBodyResponse = (
+  store: SqlStreamStore,
+  path: string,
+  result: LongPollReadResult,
+  clientCursor: string | undefined
+): Response =>
+  new Response(store.formatResponse(path, result.messages), {
+    status: 200,
+    headers: {
+      "Content-Type": result.contentType,
+      ...longPollHeaders(result, clientCursor),
+    },
+  });
+
+const longPollEmptyResponse = (
+  status: 204 | 304,
+  result: LongPollReadResult,
+  clientCursor: string | undefined
+): Response =>
+  new Response(null, {
+    status,
+    headers: longPollHeaders(result, clientCursor),
+  });
+
+/**
+ * returns one incarnation-fenced long-poll response for the SQL examples.
+ * NOTE: this keeps freshness, closed state, and incarnation handling in one place instead of copying subtle response branches across the D1 and SQLite examples.
+ */
+export async function handleSqlLongPollResponse(
+  store: SqlStreamStore,
+  path: string,
+  offset: Offset,
+  clientCursor: string | undefined,
+  ifNoneMatch: string | undefined,
+  expectedIncarnation: StreamIncarnation | undefined
+): Promise<Response> {
+  const initial = await store.get(path, {
+    offset,
+    expectedIncarnation,
+    renewTtl: false,
+  });
+
+  if (initial.messages.length > 0) {
+    return longPollBodyResponse(store, path, initial, clientCursor);
+  }
+  if (ifNoneMatch && initial.etag === ifNoneMatch) {
+    return longPollEmptyResponse(304, initial, clientCursor);
+  }
+  if (initial.closed) {
+    return longPollEmptyResponse(204, initial, clientCursor);
+  }
+
+  await store.waitForData(path, offset, LIVE_WAIT_TIMEOUT_MS, {
+    expectedIncarnation,
+    renewTtl: false,
+  });
+  const result = await store.get(path, {
+    offset,
+    expectedIncarnation,
+    renewTtl: false,
+  });
+
+  return result.messages.length === 0
+    ? longPollEmptyResponse(204, result, clientCursor)
+    : longPollBodyResponse(store, path, result, clientCursor);
+}
+
+export function appendResponse(
+  result: AppendResult | SqlAppendResult
+): Response {
   const headers = new Headers({
     [STREAM_OFFSET_HEADER]: result.nextOffset,
   });
+  if ("incarnation" in result) {
+    headers.set(STREAM_INCARNATION_HEADER, result.incarnation);
+  }
 
   if (result.closed === true) {
     headers.set(STREAM_CLOSED_HEADER, "true");

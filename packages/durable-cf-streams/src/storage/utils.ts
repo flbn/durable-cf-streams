@@ -350,7 +350,11 @@ export const closedAppendResult = (
   }
 
   if (options?.close === true && data.length === 0 && !options.producer) {
-    return { nextOffset, closed: true, appended: false };
+    return {
+      nextOffset,
+      closed: true,
+      appended: false,
+    };
   }
 
   throw new StreamClosedError(path, nextOffset);

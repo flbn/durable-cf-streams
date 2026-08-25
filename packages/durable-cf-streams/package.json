@@ -64,7 +64,8 @@
     "check": "tsc --noEmit"
   },
   "dependencies": {
-    "effect": "3.21.3"
+    "effect": "3.21.3",
+    "ulidx": "2.4.1"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "4.20260608.1",

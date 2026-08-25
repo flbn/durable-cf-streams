@@ -7,10 +7,12 @@ import {
   InvalidProducerError,
   ProducerFencedError,
   ProducerSequenceConflictError,
+  StreamConflictError,
 } from "./errors.js";
 import type {
   ProducerAppendOptions,
   ProducerAppendResult,
+  ProducerClaim,
   ProducerState,
   ProducerStateMap,
 } from "./types.js";
@@ -28,6 +30,22 @@ export type ProducerAppendDecision =
       readonly _tag: "Duplicate";
       readonly result: ProducerAppendResult;
     };
+
+export type ProducerDuplicateResultMode = "current" | "requested";
+
+const duplicateProducerAppendResult = (
+  producer: ProducerAppendOptions,
+  current: ProducerState | undefined,
+  mode: ProducerDuplicateResultMode
+): ProducerAppendResult => ({
+  id: producer.id,
+  epoch:
+    mode === "current" && current !== undefined
+      ? current.epoch
+      : producer.epoch,
+  seq: mode === "current" && current !== undefined ? current.seq : producer.seq,
+  duplicate: true,
+});
 
 const parseProducerInteger = (name: string, value: string): number => {
   if (!NON_NEGATIVE_INTEGER.test(value)) {
@@ -70,9 +88,14 @@ export const parseProducerHeaders = (
   };
 };
 
+/**
+ * evaluates one append against the caller's producer lane.
+ * NOTE: producer headers provide per-producer idempotency, not a single current writer claim for the whole stream.
+ */
 export const evaluateProducerAppend = (
   producers: ProducerStateMap,
-  producer: ProducerAppendOptions | undefined
+  producer: ProducerAppendOptions | undefined,
+  duplicateResultMode: ProducerDuplicateResultMode = "current"
 ): ProducerAppendDecision => {
   if (producer === undefined) {
     return { _tag: "NoProducer" };
@@ -112,12 +135,11 @@ export const evaluateProducerAppend = (
   if (producer.seq <= current.seq) {
     return {
       _tag: "Duplicate",
-      result: {
-        id: producer.id,
-        epoch: current.epoch,
-        seq: current.seq,
-        duplicate: true,
-      },
+      result: duplicateProducerAppendResult(
+        producer,
+        current,
+        duplicateResultMode
+      ),
     };
   }
 
@@ -125,6 +147,48 @@ export const evaluateProducerAppend = (
   if (producer.seq !== expectedSeq) {
     throw new ProducerSequenceConflictError(
       String(expectedSeq),
+      String(producer.seq)
+    );
+  }
+
+  return {
+    _tag: "Accepted",
+    nextState: { epoch: producer.epoch, seq: producer.seq },
+    result: { ...producer, duplicate: false },
+  };
+};
+
+/**
+ * evaluates one append against a stream-wide producer claim.
+ * NOTE: once a stream has a claim, only that producer id and epoch may advance the stream.
+ */
+export const evaluateClaimedProducerAppend = (
+  claim: ProducerClaim,
+  producer: ProducerAppendOptions | undefined
+): ProducerAppendDecision => {
+  if (producer === undefined) {
+    throw new InvalidProducerError(
+      "Producer headers required for claimed stream"
+    );
+  }
+
+  if (producer.id !== claim.id) {
+    throw new StreamConflictError("Producer ownership is stale");
+  }
+  if (producer.epoch !== claim.epoch) {
+    throw new ProducerFencedError(claim.epoch, producer.epoch);
+  }
+
+  if (producer.seq < claim.nextSeq) {
+    return {
+      _tag: "Duplicate",
+      result: duplicateProducerAppendResult(producer, undefined, "requested"),
+    };
+  }
+
+  if (producer.seq > claim.nextSeq) {
+    throw new ProducerSequenceConflictError(
+      String(claim.nextSeq),
       String(producer.seq)
     );
   }

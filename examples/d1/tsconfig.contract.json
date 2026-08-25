@@ -1,0 +1,16 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "lib": ["ES2022", "DOM"],
+    "paths": {
+      "@flue/runtime/adapter": [
+        "./node_modules/@flue/runtime/dist/adapter.d.mts"
+      ],
+      "@flue/runtime/test-utils/conversation-stream": [
+        "./node_modules/@flue/runtime/dist/test-utils/define-conversation-stream-store-contract-tests.d.mts"
+      ],
+      "vitest": ["./node_modules/vitest/dist/index.d.ts"]
+    }
+  },
+  "include": ["../conversation-*.ts"]
+}
