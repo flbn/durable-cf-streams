@@ -1,8 +1,8 @@
 import { Deferred, Effect } from "effect";
-import type { Offset, SqlWaitResult, StreamIncarnation } from "../types.js";
+import type { Offset, StreamIncarnation, WaitResult } from "../types.js";
 
 export type SqlWaiter = {
-  readonly deferred: Deferred.Deferred<SqlWaitResult>;
+  readonly deferred: Deferred.Deferred<WaitResult>;
   readonly offset: Offset;
   readonly incarnation: StreamIncarnation;
 };
@@ -17,9 +17,9 @@ export const waitForSqlChange = (
   offset: Offset,
   timeoutMs: number,
   incarnation: StreamIncarnation
-): Promise<SqlWaitResult> => {
+): Promise<WaitResult> => {
   const effect = Effect.gen(function* () {
-    const deferred = yield* Deferred.make<SqlWaitResult>();
+    const deferred = yield* Deferred.make<WaitResult>();
     const waiter: SqlWaiter = { deferred, offset, incarnation };
     waiters.add(waiter);
 
@@ -27,7 +27,7 @@ export const waitForSqlChange = (
       messages: [],
       timedOut: true,
       incarnation,
-    } satisfies SqlWaitResult);
+    } satisfies WaitResult);
 
     const result = yield* Effect.race(Deferred.await(deferred), timeout);
     waiters.remove(waiter);

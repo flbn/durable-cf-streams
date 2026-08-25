@@ -10,23 +10,21 @@ import type {
   ProducerClaim,
   PutOptions,
   PutResult,
-  SqlAppendOptions,
-  SqlAppendResult,
-  SqlGetOptions,
-  SqlGetResult,
-  SqlHeadResult,
-  SqlPutOptions,
-  SqlPutResult,
-  SqlWaitOptions,
-  SqlWaitResult,
   StreamAppendBatch,
   StreamIncarnation,
   StreamMessage,
   StreamStorageState,
+  WaitOptions,
   WaitResult,
 } from "../types.js";
 
+/**
+ * storage contract for incarnation-fenced transcript streams backed by bounded SQL rows.
+ * NOTE: implementations must commit stream metadata, logical append chunks, producer receipts, and caller-supplied admission predicates atomically.
+ */
 export type StreamStore = {
+  readonly producerClaimsRequired: boolean;
+
   put(path: string, options: PutOptions): Promise<PutResult>;
 
   append(
@@ -41,46 +39,14 @@ export type StreamStore = {
 
   delete(path: string): Promise<void>;
 
-  has(path: string): boolean;
-
-  waitForData(
-    path: string,
-    offset: Offset,
-    timeoutMs: number
-  ): Promise<WaitResult>;
-
-  formatResponse(path: string, messages: StreamMessage[]): Uint8Array;
-};
-
-/**
- * SQL stream capabilities for incarnation-fenced, append-batch transcript storage.
- * NOTE: whole-value stores intentionally do not implement this interface because their persistence and concurrency limits require different contracts.
- */
-export type SqlStreamStore = {
-  readonly producerClaimsRequired: boolean;
-
-  put(path: string, options: SqlPutOptions): Promise<SqlPutResult>;
-
-  append(
-    path: string,
-    data: Uint8Array,
-    options?: SqlAppendOptions
-  ): Promise<SqlAppendResult>;
-
-  get(path: string, options?: SqlGetOptions): Promise<SqlGetResult>;
-
-  head(path: string): Promise<SqlHeadResult | null>;
-
-  delete(path: string): Promise<void>;
-
   has(path: string): boolean | Promise<boolean>;
 
   waitForData(
     path: string,
     offset: Offset,
     timeoutMs: number,
-    options?: SqlWaitOptions
-  ): Promise<SqlWaitResult>;
+    options?: WaitOptions
+  ): Promise<WaitResult>;
 
   formatResponse(path: string, messages: StreamMessage[]): Uint8Array;
 

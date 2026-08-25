@@ -3,6 +3,7 @@ import {
   InvalidOffsetError,
   InvalidProducerError,
   PayloadTooLargeError,
+  StreamClosedError,
   StreamConflictError,
 } from "../errors.js";
 import { formatOffset, initialOffset, parseOffset } from "../offsets.js";
@@ -10,19 +11,15 @@ import type { ProducerAppendDecision } from "../producer.js";
 import { isJsonContentType } from "../protocol.js";
 import { StreamIncarnationSchema } from "../schema.js";
 import type {
+  AppendOptions,
+  AppendResult,
   Offset,
   ProducerRetryMetadata,
-  SqlAppendOptions,
-  SqlAppendResult,
-  SqlPutOptions,
+  PutOptions,
   StreamIncarnation,
   StreamStorageState,
 } from "../types.js";
-import {
-  closedAppendResult,
-  prepareForkData,
-  prepareInitialData,
-} from "./utils.js";
+import { prepareForkData, prepareInitialData } from "./utils.js";
 
 const MAX_PRODUCER_RETRY_METADATA_BYTES = 4 * 1024;
 const receiptEncoder = new TextEncoder();
@@ -135,7 +132,7 @@ const assertProducerRetryText = (name: string, value: string): void => {
  */
 export const normalizeProducerRetryIdentity = (
   metadata: ProducerRetryMetadata | undefined,
-  submission: SqlAppendOptions["submission"]
+  submission: AppendOptions["submission"]
 ): NormalizedProducerRetryIdentity => {
   if (submission !== undefined && metadata !== undefined) {
     throw new InvalidProducerError(
@@ -194,7 +191,7 @@ export const assertProducerRetryReceiptMatches = (
   requested: {
     readonly closed: boolean;
     readonly retryMetadata: ProducerRetryMetadata | undefined;
-    readonly submission: SqlAppendOptions["submission"];
+    readonly submission: AppendOptions["submission"];
     readonly dataLength: number;
     readonly requireContentMatch: boolean;
   }
@@ -364,24 +361,36 @@ export const prepareForkDataWithTail = (
   );
 };
 
-export const closedSqlAppendResult = (
+export const closedAppendResult = (
   path: string,
   nextOffset: Offset,
   closed: boolean,
   data: Uint8Array,
-  options: SqlAppendOptions | undefined,
+  options: AppendOptions | undefined,
   decision: ProducerAppendDecision,
   incarnation: StreamIncarnation
-): SqlAppendResult | undefined => {
-  const result = closedAppendResult(
-    path,
-    nextOffset,
-    closed,
-    data,
-    options,
-    decision
-  );
-  return result === undefined ? undefined : { ...result, incarnation };
+): AppendResult | undefined => {
+  if (!closed) {
+    return;
+  }
+  if (decision._tag === "Duplicate") {
+    return {
+      incarnation,
+      nextOffset,
+      producer: decision.result,
+      closed: true,
+      appended: false,
+    };
+  }
+  if (options?.close === true && data.length === 0 && !options.producer) {
+    return {
+      incarnation,
+      nextOffset,
+      closed: true,
+      appended: false,
+    };
+  }
+  throw new StreamClosedError(path, nextOffset);
 };
 
 export const streamStorageState = (
@@ -402,7 +411,7 @@ export const streamStorageState = (
  */
 export const assertAppendPreconditionSubmission = (
   path: string,
-  options: SqlAppendOptions | undefined
+  options: AppendOptions | undefined
 ): void => {
   if (options?.precondition !== undefined && options.submission === undefined) {
     throw new InvalidProducerError(
@@ -418,7 +427,7 @@ export const assertAppendPreconditionSubmission = (
 export const assertStrictSqlAppend = (
   path: string,
   requireProducerClaim: boolean,
-  options: SqlAppendOptions | undefined
+  options: AppendOptions | undefined
 ): void => {
   if (!requireProducerClaim) {
     return;
@@ -448,7 +457,7 @@ export const assertStrictSqlAppend = (
 
 const assertStrictSqlAppendAuthorization = (
   path: string,
-  options: SqlAppendOptions
+  options: AppendOptions
 ): void => {
   const hasSubmission = options.submission !== undefined;
   const markedUnowned = options.unownedAppend === true;
@@ -475,7 +484,7 @@ const assertStrictSqlAppendAuthorization = (
 export const assertStrictSqlCreate = (
   path: string,
   requireProducerClaim: boolean,
-  options: SqlPutOptions
+  options: PutOptions
 ): void => {
   if (!requireProducerClaim) {
     return;
@@ -498,7 +507,7 @@ export const appendResultWithOffset = (
   closed: boolean,
   appended: boolean,
   decision: ProducerAppendDecision
-): SqlAppendResult => ({
+): AppendResult => ({
   incarnation,
   ...(offset === undefined ? {} : { offset }),
   nextOffset,

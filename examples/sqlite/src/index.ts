@@ -43,9 +43,9 @@ import {
 import {
   appendResponse,
   createAsyncQueue,
-  createSqlSSEControlSender,
+  createSSEControlSender,
   createSSEWriter,
-  handleSqlLongPollResponse,
+  handleLongPollResponse,
   isReservedControlPath,
   isStreamClosedRequest,
   LIVE_WAIT_TIMEOUT_MS,
@@ -56,10 +56,10 @@ import {
   parseProducerRetryIdentity,
   parsePutContentType,
   parseTtlAndExpires,
-  pumpSqlSSEStream,
+  pumpSSEStream,
   reservedControlResponse,
   resolveReadRequest,
-  type SendSqlSSEControl,
+  type SendSSEControl,
   type SSEDataEncoding,
   streamMetadataHeaders,
   tailOffsetCacheHeaders,
@@ -527,7 +527,7 @@ export class StreamDO extends DurableObject<Env> {
     controller: ReadableStreamDefaultController<Uint8Array>
   ): Promise<void> {
     const sse = createSSEWriter(controller);
-    const sendControl = createSqlSSEControlSender(sse, clientCursor);
+    const sendControl = createSSEControlSender(sse, clientCursor);
 
     const sendData = (data: Uint8Array, _contentType: string) => {
       sse.send(
@@ -564,10 +564,10 @@ export class StreamDO extends DurableObject<Env> {
       cancelled: boolean;
       expectedIncarnation?: ReturnType<typeof parseExpectedIncarnation>;
     },
-    sendControl: SendSqlSSEControl,
+    sendControl: SendSSEControl,
     sendData: (data: Uint8Array, contentType: string) => void
   ): Promise<void> {
-    await pumpSqlSSEStream(
+    await pumpSSEStream(
       this.store,
       path,
       state,
@@ -584,7 +584,7 @@ export class StreamDO extends DurableObject<Env> {
     ifNoneMatch?: string,
     expectedIncarnation?: ReturnType<typeof parseExpectedIncarnation>
   ): Promise<Response> {
-    return await handleSqlLongPollResponse(
+    return await handleLongPollResponse(
       this.store,
       path,
       offset,

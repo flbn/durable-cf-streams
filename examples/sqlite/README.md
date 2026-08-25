@@ -9,9 +9,9 @@ pnpm install
 pnpm test
 ```
 
-## key differences from memory example
+## storage model
 
-- uses `SqliteStore` instead of `MemoryStore`
+- stores stream metadata and bounded chunks in durable object sqlite
 - data persists across DO restarts
 - declares the Durable Object with `new_sqlite_classes` in `wrangler.toml`
 - extends `DurableObject` base class for proper typing

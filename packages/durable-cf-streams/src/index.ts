@@ -137,7 +137,7 @@ export {
   ProducerStateSchema,
   StreamIncarnationSchema,
 } from "./schema.js";
-export type { SqlStreamStore, StreamStore } from "./storage/interface.js";
+export type { StreamStore } from "./storage/interface.js";
 export type {
   AppendOptions,
   AppendPrecondition,
@@ -159,19 +159,11 @@ export type {
   ProducerSubmission,
   PutOptions,
   PutResult,
-  SqlAppendOptions,
-  SqlAppendResult,
-  SqlGetOptions,
-  SqlGetResult,
-  SqlHeadResult,
-  SqlPutOptions,
-  SqlPutResult,
-  SqlWaitOptions,
-  SqlWaitResult,
   StreamAppendBatch,
   StreamIncarnation,
   StreamMessage,
   StreamMetadata,
   StreamStorageState,
+  WaitOptions,
   WaitResult,
 } from "./types.js";

@@ -1,6 +1,6 @@
 # durable-cf-streams
 
-building blocks for [durable streams](https://github.com/durable-streams/durable-streams) on cloudflare. storage backends and utilities. the idea is that you can borrow utilities and wire up http (or whatever) however you want.
+bounded SQL storage for [durable streams](https://github.com/durable-streams/durable-streams) on cloudflare. the package owns persistence, producer fencing, incarnation checks, bounded reads, and fold checkpoints while callers own transport and admission policy.
 
 ## install
 
@@ -13,19 +13,13 @@ pnpm add durable-cf-streams
 <!-- storage backend exports from packages/durable-cf-streams/src/storage/index.ts and packages/durable-cf-streams/package.json#exports -->
 
 ```typescript
-import { MemoryStore } from "durable-cf-streams/storage/memory";
 import {
   SqliteStore,
   createStrictSqliteStore,
 } from "durable-cf-streams/storage/sqlite";
 import { D1Store, createStrictD1Store } from "durable-cf-streams/storage/d1";
-import { KVStore } from "durable-cf-streams/storage/kv";
-import { R2Store } from "durable-cf-streams/storage/r2";
 
-// in-memory (for durable objects without persistence)
-const store = new MemoryStore();
-
-// sqlite (generic durable object persistence with bounded chunk rows)
+// durable object sqlite with bounded chunk rows
 const store = new SqliteStore(state.storage);
 store.initialize(); // creates tables
 
@@ -40,12 +34,6 @@ await store.initialize(); // creates tables
 // d1 for canonical transcripts: require an acquired producer before data writes
 const strictStore = createStrictD1Store(env.DB);
 await strictStore.initialize();
-
-// workers kv
-const store = new KVStore(env.KV);
-
-// r2 bucket
-const store = new R2Store(env.BUCKET);
 ```
 
 `SqliteStore` and `D1Store` keep bounded append bytes in chunk rows while the authoritative stream row owns identity, incarnation, offsets, and producer state.
@@ -53,37 +41,22 @@ They use a breaking schema and do not migrate old `streams.data` rows.
 Operational limits and invariants are documented beside the store options and interface methods that enforce them.
 SQLite and D1 fold checkpoints use bounded, surrogate-safe string chunks with independent `maxCheckpointStringLength` and `maxCheckpointChunks` ceilings. Both stores reject configurations whose aggregate ceiling exceeds the atomic transaction's row budget.
 
-## storage interfaces
+## storage interface
 
-<!-- public StreamStore and SqlStreamStore interfaces from packages/durable-cf-streams/src/storage/interface.ts -->
+<!-- public StreamStore interface from packages/durable-cf-streams/src/storage/interface.ts -->
 
-all backends implement the generic stream contract:
+`D1Store` and `SqliteStore` implement one strong stream contract:
 
 ```typescript
 interface StreamStore {
+  readonly producerClaimsRequired: boolean;
   put(path: string, options: PutOptions): Promise<PutResult>;
   append(path: string, data: Uint8Array, options?: AppendOptions): Promise<AppendResult>;
   get(path: string, options?: GetOptions): Promise<GetResult>;
   head(path: string): Promise<HeadResult | null>;
   delete(path: string): Promise<void>;
-  has(path: string): boolean;
-  waitForData(path: string, offset: string, timeoutMs: number): Promise<WaitResult>;
-  formatResponse(path: string, messages: StreamMessage[]): Uint8Array;
-}
-```
-
-`D1Store` and `SqliteStore` also implement the SQL contract used for incarnation-fenced transcript storage. SQL-only options and results are separate so KV, R2, and memory callers cannot request guarantees those backends do not provide.
-
-```typescript
-interface SqlStreamStore {
-  readonly producerClaimsRequired: boolean;
-  put(path: string, options: SqlPutOptions): Promise<SqlPutResult>;
-  append(path: string, data: Uint8Array, options?: SqlAppendOptions): Promise<SqlAppendResult>;
-  get(path: string, options?: SqlGetOptions): Promise<SqlGetResult>;
-  head(path: string): Promise<SqlHeadResult | null>;
-  delete(path: string): Promise<void>;
   has(path: string): boolean | Promise<boolean>;
-  waitForData(path: string, offset: string, timeoutMs: number, options?: SqlWaitOptions): Promise<SqlWaitResult>;
+  waitForData(path: string, offset: string, timeoutMs: number, options?: WaitOptions): Promise<WaitResult>;
   formatResponse(path: string, messages: StreamMessage[]): Uint8Array;
   acquireProducer(path: string, producerId: string): Promise<ProducerClaim>;
   getStreamStorageState(path: string): Promise<StreamStorageState | null>;
@@ -295,9 +268,7 @@ export class StreamDO extends DurableObject {
       return new Response(null, {
         status: result.created ? 201 : 200,
         headers: {
-          ...(result.incarnation === undefined
-            ? {}
-            : { [STREAM_INCARNATION_HEADER]: result.incarnation }),
+          [STREAM_INCARNATION_HEADER]: result.incarnation,
           [STREAM_OFFSET_HEADER]: result.nextOffset,
           "Content-Type": result.contentType,
         },

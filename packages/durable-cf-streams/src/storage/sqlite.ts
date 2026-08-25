@@ -31,24 +31,24 @@ import {
   processJsonAppend,
 } from "../protocol.js";
 import type {
+  AppendOptions,
+  AppendResult,
   FoldCheckpoint,
   GetFoldCheckpointOptions,
+  GetOptions,
+  GetResult,
+  HeadResult,
   Offset,
   ProducerClaim,
   ProducerState,
-  SqlAppendOptions,
-  SqlAppendResult,
-  SqlGetOptions,
-  SqlGetResult,
-  SqlHeadResult,
-  SqlPutOptions,
-  SqlPutResult,
-  SqlWaitOptions,
-  SqlWaitResult,
+  PutOptions,
+  PutResult,
   StreamAppendBatch,
   StreamIncarnation,
   StreamMessage,
   StreamStorageState,
+  WaitOptions,
+  WaitResult,
 } from "../types.js";
 import {
   createFoldCheckpointSql,
@@ -62,7 +62,7 @@ import {
   prepareFoldCheckpointWrite,
   resolveFoldCheckpointStringLength,
 } from "./fold-checkpoints.js";
-import type { SqlStreamStore } from "./interface.js";
+import type { StreamStore } from "./interface.js";
 import { rethrowSqlPayloadTooLargeError } from "./platform-errors.js";
 import {
   readSqlAppendBatches,
@@ -79,7 +79,7 @@ import {
   assertStrictSqlAppend,
   assertStrictSqlCreate,
   bytesEqual,
-  closedSqlAppendResult,
+  closedAppendResult,
   generateIncarnation,
   initialChunkRanges,
   normalizeProducerRetryIdentity,
@@ -239,7 +239,7 @@ export type SqliteStoreOptions = {
   readonly maxCheckpointChunks?: number;
   /**
    * require every append to use a stream-wide producer acquired through `acquireProducer` and the stream incarnation returned by the claim.
-   * NOTE: enable this for canonical transcripts; per-producer idempotency without a claim stays available only for generic stream use.
+   * NOTE: enable this for canonical transcripts; stores without this option also accept per-producer idempotency without an acquired claim.
    */
   readonly requireProducerClaim?: boolean;
 };
@@ -293,7 +293,7 @@ const resolvePositiveSafeInteger = (name: string, value: number): number => {
 };
 
 const assertSqliteAppendPrecondition = (
-  precondition: SqlAppendOptions["precondition"]
+  precondition: AppendOptions["precondition"]
 ): void => {
   if (precondition === undefined) {
     return;
@@ -311,7 +311,7 @@ const assertSqliteAppendPrecondition = (
  * NOTE: producer idempotency state lives in `stream_producers`, keeping the stream metadata row bounded.
  * NOTE: one append may spill into multiple bounded chunk rows while keeping one logical append index.
  */
-export class SqliteStore implements SqlStreamStore {
+export class SqliteStore implements StreamStore {
   private readonly sql: SqlStorage;
   private readonly transactionSync: <T>(operation: () => T) => T;
   private readonly maxChunkBytes: number;
@@ -620,7 +620,7 @@ ${SqliteStore.foldCheckpointChunkSchema}`;
     return row;
   }
 
-  private prepareCreate(options: SqlPutOptions): PreparedCreate {
+  private prepareCreate(options: PutOptions): PreparedCreate {
     if (options.forkedFrom === undefined) {
       const prepared = prepareInitialData(options);
       this.assertAppendSize(prepared.data.length);
@@ -670,7 +670,7 @@ ${SqliteStore.foldCheckpointChunkSchema}`;
    * NOTE: linked parent chunks would save space, but v1 keeps delete and fork lifetime local by giving the child its own bytes.
    */
   private prepareForkCreate(
-    options: SqlPutOptions,
+    options: PutOptions,
     sourcePath: string
   ): PreparedCreate {
     const source = this.getStreamRow(sourcePath);
@@ -754,8 +754,8 @@ ${SqliteStore.foldCheckpointChunkSchema}`;
 
   private idempotentCreateResult(
     existing: StreamRow,
-    options: SqlPutOptions
-  ): SqlPutResult {
+    options: PutOptions
+  ): PutResult {
     if (existing.deleted === 1) {
       throw new StreamConflictError("stream is gone");
     }
@@ -795,7 +795,7 @@ ${SqliteStore.foldCheckpointChunkSchema}`;
 
   private assertIdempotentCreateData(
     existing: StreamRow,
-    options: SqlPutOptions
+    options: PutOptions
   ): void {
     const requested = this.prepareCreate(options);
     if (offsetToBytePos(existing.next_offset) > this.maxAppendBytes) {
@@ -815,7 +815,7 @@ ${SqliteStore.foldCheckpointChunkSchema}`;
     }
   }
 
-  put(path: string, options: SqlPutOptions): Promise<SqlPutResult> {
+  put(path: string, options: PutOptions): Promise<PutResult> {
     assertStrictSqlCreate(path, this.producerClaimsRequired, options);
     const existing = this.getStreamRow(path);
 
@@ -891,8 +891,8 @@ ${SqliteStore.foldCheckpointChunkSchema}`;
   append(
     path: string,
     data: Uint8Array,
-    options?: SqlAppendOptions
-  ): Promise<SqlAppendResult> {
+    options?: AppendOptions
+  ): Promise<AppendResult> {
     const stream = this.getStreamRow(path);
     if (!stream) {
       throw new StreamNotFoundError(path);
@@ -984,8 +984,8 @@ ${SqliteStore.foldCheckpointChunkSchema}`;
     append: PreparedAppendPayload,
     shouldClose: boolean,
     producerDecision: ProducerAppendDecision,
-    options: SqlAppendOptions | undefined
-  ): SqlAppendResult | undefined {
+    options: AppendOptions | undefined
+  ): AppendResult | undefined {
     if (producerDecision._tag !== "Duplicate") {
       return;
     }
@@ -1017,8 +1017,8 @@ ${SqliteStore.foldCheckpointChunkSchema}`;
     append: PreparedAppendPayload,
     shouldClose: boolean,
     producerDecision: ProducerAppendDecision,
-    options: SqlAppendOptions | undefined
-  ): SqlAppendResult | undefined {
+    options: AppendOptions | undefined
+  ): AppendResult | undefined {
     if (stream.closed !== 1) {
       return;
     }
@@ -1040,7 +1040,7 @@ ${SqliteStore.foldCheckpointChunkSchema}`;
         appended: false,
       };
     }
-    const result = closedSqlAppendResult(
+    const result = closedAppendResult(
       path,
       stream.next_offset,
       true,
@@ -1060,7 +1060,7 @@ ${SqliteStore.foldCheckpointChunkSchema}`;
     stream: StreamRow,
     append: PreparedAppendPayload,
     shouldClose: boolean,
-    options: SqlAppendOptions
+    options: AppendOptions
   ): ProducerAppendReceiptOffsets {
     try {
       return this.assertProducerRetryMatches(
@@ -1087,7 +1087,7 @@ ${SqliteStore.foldCheckpointChunkSchema}`;
     append: PreparedAppendPayload,
     shouldClose: boolean,
     producerDecision: ProducerAppendDecision,
-    options: SqlAppendOptions | undefined
+    options: AppendOptions | undefined
   ): void {
     try {
       this.writeTransaction(() => {
@@ -1114,7 +1114,7 @@ ${SqliteStore.foldCheckpointChunkSchema}`;
     append: PreparedAppendPayload,
     shouldClose: boolean,
     producerDecision: ProducerAppendDecision,
-    options: SqlAppendOptions | undefined,
+    options: AppendOptions | undefined,
     lastAccessedAt: number | null
   ): void {
     const nextProducerSequence =
@@ -1282,7 +1282,7 @@ ${SqliteStore.foldCheckpointChunkSchema}`;
     return Promise.resolve(checkpoint);
   }
 
-  get(path: string, options?: SqlGetOptions): Promise<SqlGetResult> {
+  get(path: string, options?: GetOptions): Promise<GetResult> {
     const stream = this.getStreamRow(path);
     if (!stream) {
       throw new StreamNotFoundError(path);
@@ -1317,7 +1317,7 @@ ${SqliteStore.foldCheckpointChunkSchema}`;
     });
   }
 
-  head(path: string): Promise<SqlHeadResult | null> {
+  head(path: string): Promise<HeadResult | null> {
     const stream = this.getStreamRow(path);
     if (!stream) {
       return Promise.resolve(null);
@@ -1478,8 +1478,8 @@ ${SqliteStore.foldCheckpointChunkSchema}`;
     path: string,
     offset: Offset,
     timeoutMs: number,
-    options?: SqlWaitOptions
-  ): Promise<SqlWaitResult> {
+    options?: WaitOptions
+  ): Promise<WaitResult> {
     const stream = this.getStreamRow(path);
     if (!stream) {
       throw new StreamNotFoundError(path);
@@ -1618,7 +1618,7 @@ ${SqliteStore.foldCheckpointChunkSchema}`;
 
   private getProducerState(
     stream: StreamRow,
-    producer: SqlAppendOptions["producer"]
+    producer: AppendOptions["producer"]
   ): ProducerState | undefined {
     if (producer === undefined) {
       return;
@@ -1642,7 +1642,7 @@ ${SqliteStore.foldCheckpointChunkSchema}`;
 
   private evaluateProducerDecision(
     stream: StreamRow,
-    producer: SqlAppendOptions["producer"]
+    producer: AppendOptions["producer"]
   ): ProducerAppendDecision {
     if (stream.producer_id !== null) {
       return evaluateClaimedProducerAppend(
@@ -1704,8 +1704,8 @@ ${SqliteStore.foldCheckpointChunkSchema}`;
     append: PreparedAppendPayload,
     decision: ProducerAppendDecision,
     closed: boolean,
-    retryMetadata: SqlAppendOptions["producerRetryMetadata"],
-    submission: SqlAppendOptions["submission"]
+    retryMetadata: AppendOptions["producerRetryMetadata"],
+    submission: AppendOptions["submission"]
   ): void {
     if (decision._tag !== "Accepted") {
       return;
@@ -1736,12 +1736,12 @@ ${SqliteStore.foldCheckpointChunkSchema}`;
 
   private assertProducerRetryMatches(
     path: string,
-    producer: SqlAppendOptions["producer"],
+    producer: AppendOptions["producer"],
     append: PreparedAppendPayload,
     closed: boolean,
     incarnation: StreamIncarnation,
-    retryMetadata: SqlAppendOptions["producerRetryMetadata"],
-    submission: SqlAppendOptions["submission"],
+    retryMetadata: AppendOptions["producerRetryMetadata"],
+    submission: AppendOptions["submission"],
     requireContentMatch = true
   ): ProducerAppendReceiptOffsets {
     if (producer === undefined) {

@@ -1,7 +1,7 @@
 {
   "name": "durable-cf-streams",
   "version": "1.0.1",
-  "description": "pure building blocks for durable streams on cloudflare",
+  "description": "bounded sql storage for durable streams on cloudflare",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -14,8 +14,7 @@
     "durable-objects",
     "streams",
     "d1",
-    "kv",
-    "r2"
+    "sqlite"
   ],
   "type": "module",
   "main": "./dist/index.js",
@@ -29,21 +28,9 @@
       "types": "./dist/storage/index.d.ts",
       "import": "./dist/storage/index.js"
     },
-    "./storage/memory": {
-      "types": "./dist/storage/memory.d.ts",
-      "import": "./dist/storage/memory.js"
-    },
     "./storage/d1": {
       "types": "./dist/storage/d1.d.ts",
       "import": "./dist/storage/d1.js"
-    },
-    "./storage/kv": {
-      "types": "./dist/storage/kv.d.ts",
-      "import": "./dist/storage/kv.js"
-    },
-    "./storage/r2": {
-      "types": "./dist/storage/r2.d.ts",
-      "import": "./dist/storage/r2.js"
     },
     "./storage/sqlite": {
       "types": "./dist/storage/sqlite.d.ts",

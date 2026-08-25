@@ -7,7 +7,7 @@ import {
   type ConversationStreamIdentity,
   createConversationStore,
   type ProducerSubmission,
-  type SqlStreamStore,
+  type StreamStore,
 } from "durable-cf-streams";
 
 export const CONVERSATION_STORE_CONTRACT_ROUTE_PREFIX =
@@ -51,13 +51,13 @@ type FoldCheckpointRequest = {
 };
 
 export const createConversationContractStore = (
-  store: SqlStreamStore,
+  store: StreamStore,
   options: ConversationStoreContractRouteOptions
 ): ConversationStore<unknown> =>
   createTypedConversationContractStore(store, options);
 
 export const createTypedConversationContractStore = <Record>(
-  store: SqlStreamStore,
+  store: StreamStore,
   options: ConversationStoreContractRouteOptions
 ): ConversationStore<Record> =>
   createConversationStore<Record>(store, {

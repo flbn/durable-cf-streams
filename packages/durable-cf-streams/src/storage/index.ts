@@ -11,10 +11,7 @@ export {
   DEFAULT_D1_STRICT_MAX_APPEND_BYTES,
   type StrictD1StoreOptions,
 } from "./d1.js";
-export type { SqlStreamStore, StreamStore } from "./interface.js";
-export { KVStore } from "./kv.js";
-export { MemoryStore } from "./memory.js";
-export { R2Store } from "./r2.js";
+export type { StreamStore } from "./interface.js";
 export {
   createStrictSqliteStore,
   DEFAULT_SQLITE_MAX_APPEND_BYTES,

@@ -1,12 +1,9 @@
 import type {
+  AppendOptions,
   AppendResult,
+  GetResult,
   HeadResult,
   Offset,
-  SqlAppendOptions,
-  SqlAppendResult,
-  SqlGetResult,
-  SqlHeadResult,
-  SqlStreamStore,
   StreamIncarnation,
   StreamStore,
 } from "durable-cf-streams";
@@ -360,7 +357,7 @@ export type ResolvedOffsetResult =
   | { ok: false; error: Response };
 
 type StreamHeadReader = {
-  head(path: string): Promise<HeadResult | SqlHeadResult | null>;
+  head(path: string): Promise<HeadResult | null>;
 };
 
 export async function resolveReadOffset(
@@ -465,14 +462,10 @@ export async function resolveReadRequest(
 
 type SSELoopState = {
   currentOffset: Offset;
-};
-
-type SqlSSELoopState = SSELoopState & {
   expectedIncarnation?: StreamIncarnation;
 };
 
-export type SendSSEControl = (offset: Offset, closed?: boolean) => void;
-export type SendSqlSSEControl = (
+export type SendSSEControl = (
   offset: Offset,
   incarnation: StreamIncarnation | undefined,
   closed?: boolean,
@@ -480,10 +473,10 @@ export type SendSqlSSEControl = (
 ) => void;
 export type SendSSEData = (data: Uint8Array, contentType: string) => void;
 
-export function createSqlSSEControlSender(
+export function createSSEControlSender(
   sse: ReturnType<typeof createSSEWriter>,
   clientCursor: string | undefined
-): SendSqlSSEControl {
+): SendSSEControl {
   return (nextOffset, incarnation, closed = false, upToDate = true) => {
     sse.send(
       "control",
@@ -492,73 +485,11 @@ export function createSqlSSEControlSender(
   };
 }
 
-export async function sendSSESnapshot(
+const sendSSESnapshot = async (
   store: StreamStore,
   path: string,
   state: SSELoopState,
   sendControl: SendSSEControl,
-  sendData: SendSSEData
-): Promise<boolean> {
-  const result = await store.get(path, { offset: state.currentOffset });
-
-  if (result.messages.length > 0) {
-    const body = store.formatResponse(path, result.messages);
-    sendData(body, result.contentType);
-    state.currentOffset = result.nextOffset;
-  }
-
-  sendControl(state.currentOffset, result.closed);
-  return result.closed;
-}
-
-async function sendSSETimeoutControl(
-  store: StreamStore,
-  path: string,
-  state: SSELoopState,
-  sendControl: SendSSEControl
-): Promise<boolean> {
-  const current = await store.get(path, { offset: state.currentOffset });
-  sendControl(current.nextOffset, current.closed);
-  return current.closed;
-}
-
-export async function pumpSSEStream(
-  store: StreamStore,
-  path: string,
-  state: SSELoopState & { cancelled: boolean },
-  timeoutMs: number,
-  sendControl: SendSSEControl,
-  sendData: SendSSEData
-): Promise<void> {
-  if (!store.has(path)) {
-    throw new Error("Stream not found");
-  }
-
-  if (await sendSSESnapshot(store, path, state, sendControl, sendData)) {
-    return;
-  }
-
-  while (!state.cancelled) {
-    if (!store.has(path)) {
-      throw new Error("Stream not found");
-    }
-
-    const wait = await store.waitForData(path, state.currentOffset, timeoutMs);
-    const closed = wait.timedOut
-      ? await sendSSETimeoutControl(store, path, state, sendControl)
-      : await sendSSESnapshot(store, path, state, sendControl, sendData);
-
-    if (closed) {
-      return;
-    }
-  }
-}
-
-const sendSqlSSESnapshot = async (
-  store: SqlStreamStore,
-  path: string,
-  state: SqlSSELoopState,
-  sendControl: SendSqlSSEControl,
   sendData: SendSSEData
 ): Promise<boolean> => {
   const result = await store.get(path, {
@@ -581,11 +512,11 @@ const sendSqlSSESnapshot = async (
   return result.closed;
 };
 
-const sendSqlSSETimeoutControl = async (
-  store: SqlStreamStore,
+const sendSSETimeoutControl = async (
+  store: StreamStore,
   path: string,
-  state: SqlSSELoopState,
-  sendControl: SendSqlSSEControl
+  state: SSELoopState,
+  sendControl: SendSSEControl
 ): Promise<boolean> => {
   const current = await store.get(path, {
     offset: state.currentOffset,
@@ -601,19 +532,19 @@ const sendSqlSSETimeoutControl = async (
   return current.closed;
 };
 
-export async function pumpSqlSSEStream(
-  store: SqlStreamStore,
+export async function pumpSSEStream(
+  store: StreamStore,
   path: string,
-  state: SqlSSELoopState & { cancelled: boolean },
+  state: SSELoopState & { cancelled: boolean },
   timeoutMs: number,
-  sendControl: SendSqlSSEControl,
+  sendControl: SendSSEControl,
   sendData: SendSSEData
 ): Promise<void> {
   if (!(await store.has(path))) {
     throw new Error("Stream not found");
   }
 
-  if (await sendSqlSSESnapshot(store, path, state, sendControl, sendData)) {
+  if (await sendSSESnapshot(store, path, state, sendControl, sendData)) {
     return;
   }
 
@@ -627,8 +558,8 @@ export async function pumpSqlSSEStream(
       renewTtl: false,
     });
     const closed = wait.timedOut
-      ? await sendSqlSSETimeoutControl(store, path, state, sendControl)
-      : await sendSqlSSESnapshot(store, path, state, sendControl, sendData);
+      ? await sendSSETimeoutControl(store, path, state, sendControl)
+      : await sendSSESnapshot(store, path, state, sendControl, sendData);
 
     if (closed) {
       return;
@@ -642,7 +573,7 @@ export function parseProducerOptions(request: Request) {
 
 export function parseProducerRetryIdentity(
   request: Request
-): Pick<SqlAppendOptions, "producerRetryMetadata" | "submission"> {
+): Pick<AppendOptions, "producerRetryMetadata" | "submission"> {
   const metadata = request.headers.get(PRODUCER_RETRY_METADATA_HEADER);
   const submissionId = request.headers.get(PRODUCER_SUBMISSION_ID_HEADER);
   const attemptId = request.headers.get(PRODUCER_ATTEMPT_ID_HEADER);
@@ -704,10 +635,8 @@ export function streamMetadataHeaders(result: {
   };
 }
 
-type LongPollReadResult = SqlGetResult;
-
 const longPollHeaders = (
-  result: LongPollReadResult,
+  result: GetResult,
   clientCursor: string | undefined
 ): HeadersInit => ({
   ETag: result.etag,
@@ -718,9 +647,9 @@ const longPollHeaders = (
 });
 
 const longPollBodyResponse = (
-  store: SqlStreamStore,
+  store: StreamStore,
   path: string,
-  result: LongPollReadResult,
+  result: GetResult,
   clientCursor: string | undefined
 ): Response =>
   new Response(store.formatResponse(path, result.messages), {
@@ -733,7 +662,7 @@ const longPollBodyResponse = (
 
 const longPollEmptyResponse = (
   status: 204 | 304,
-  result: LongPollReadResult,
+  result: GetResult,
   clientCursor: string | undefined
 ): Response =>
   new Response(null, {
@@ -742,11 +671,11 @@ const longPollEmptyResponse = (
   });
 
 /**
- * returns one incarnation-fenced long-poll response for the SQL examples.
+ * returns one incarnation-fenced long-poll response for the examples.
  * NOTE: this keeps freshness, closed state, and incarnation handling in one place instead of copying subtle response branches across the D1 and SQLite examples.
  */
-export async function handleSqlLongPollResponse(
-  store: SqlStreamStore,
+export async function handleLongPollResponse(
+  store: StreamStore,
   path: string,
   offset: Offset,
   clientCursor: string | undefined,
@@ -784,15 +713,11 @@ export async function handleSqlLongPollResponse(
     : longPollBodyResponse(store, path, result, clientCursor);
 }
 
-export function appendResponse(
-  result: AppendResult | SqlAppendResult
-): Response {
+export function appendResponse(result: AppendResult): Response {
   const headers = new Headers({
     [STREAM_OFFSET_HEADER]: result.nextOffset,
   });
-  if ("incarnation" in result) {
-    headers.set(STREAM_INCARNATION_HEADER, result.incarnation);
-  }
+  headers.set(STREAM_INCARNATION_HEADER, result.incarnation);
 
   if (result.closed === true) {
     headers.set(STREAM_CLOSED_HEADER, "true");

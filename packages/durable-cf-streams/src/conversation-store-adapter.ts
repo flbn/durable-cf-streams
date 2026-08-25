@@ -18,7 +18,7 @@ import {
   parseOffset,
 } from "./offsets.js";
 import { StreamIncarnationSchema } from "./schema.js";
-import type { SqlStreamStore } from "./storage/interface.js";
+import type { StreamStore } from "./storage/interface.js";
 import type {
   AppendPrecondition,
   Offset,
@@ -187,7 +187,7 @@ export const parseConversationAgentStreamPath = (
  * NOTE: use `createStrictSqliteStore` or `createStrictD1Store`; generic stores do not enforce the single-producer transcript fence this wrapper relies on.
  */
 export const createConversationStore = <Record>(
-  store: SqlStreamStore,
+  store: StreamStore,
   options: ConversationStoreAdapterOptions<Record>
 ): ConversationStore<Record> => {
   assertStrictConversationStore(store);
@@ -304,7 +304,7 @@ export const createConversationStore = <Record>(
   return conversationStore;
 };
 
-const assertStrictConversationStore = (store: SqlStreamStore): void => {
+const assertStrictConversationStore = (store: StreamStore): void => {
   if (!store.producerClaimsRequired) {
     throw new InvalidProducerError(
       "conversation storage requires producer claims"
@@ -313,7 +313,7 @@ const assertStrictConversationStore = (store: SqlStreamStore): void => {
 };
 
 const appendConversationBatch = async <Record>(
-  store: SqlStreamStore,
+  store: StreamStore,
   input: ConversationAppendInput<Record>,
   options: ConversationStoreAdapterOptions<Record>,
   notify: (path: string) => void
@@ -360,7 +360,7 @@ const appendConversationBatch = async <Record>(
 };
 
 const readConversationPage = async <Record>(
-  store: SqlStreamStore,
+  store: StreamStore,
   path: string,
   options: ConversationReadOptions | undefined
 ): Promise<ConversationStreamReadResult<Record>> => {
@@ -613,11 +613,11 @@ const conversationOffsetFromLocalNextOffset = (
   return formatConversationBatchOffset(parsed.seq - 1);
 };
 
-const readStorageState = async (store: SqlStreamStore, path: string) =>
+const readStorageState = async (store: StreamStore, path: string) =>
   await store.getStreamStorageState(path);
 
 const localFoldCheckpointOffset = async (
-  store: SqlStreamStore,
+  store: StreamStore,
   path: string,
   conversationOffset: string,
   incarnation: string
@@ -640,7 +640,7 @@ const localFoldCheckpointOffset = async (
 };
 
 const localOptionalFoldCheckpointOffset = async (
-  store: SqlStreamStore,
+  store: StreamStore,
   path: string,
   conversationOffset: string
 ): Promise<Offset | null | undefined> => {
@@ -665,7 +665,7 @@ const localOptionalFoldCheckpointOffset = async (
 };
 
 const readConversationFoldCheckpoint = async (
-  store: SqlStreamStore,
+  store: StreamStore,
   path: string,
   options?: { readonly atOrBefore?: string }
 ): Promise<ConversationFoldCheckpoint | null> => {
@@ -715,7 +715,7 @@ const parseConversationIdentity = (
 };
 
 const readConversationBatches = async <Record>(
-  store: SqlStreamStore,
+  store: StreamStore,
   path: string,
   incarnation: StreamIncarnation,
   start: number,

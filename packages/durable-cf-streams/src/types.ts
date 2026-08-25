@@ -39,6 +39,12 @@ export type PutOptions = {
   readonly forkedFrom?: string;
   readonly forkOffset?: Offset;
   readonly forkSubOffset?: number;
+  readonly expectedIncarnation?: StreamIncarnation;
+  /**
+   * adapter-owned stream identity that must commit with create.
+   * NOTE: canonical transcript stores keep identity as storage metadata, not as bytes in the stream body.
+   */
+  readonly streamIdentityJson?: string;
 };
 
 export type PutResult = {
@@ -46,6 +52,11 @@ export type PutResult = {
   readonly nextOffset: Offset;
   readonly contentType: string;
   readonly closed?: boolean;
+  /**
+   * generation minted when the path is first created.
+   * NOTE: clients that retain offsets across delete and recreate must fence later reads and writes with this value.
+   */
+  readonly incarnation: StreamIncarnation;
 };
 
 /**
@@ -76,6 +87,23 @@ export type AppendOptions = {
   readonly seq?: string;
   readonly producer?: ProducerAppendOptions;
   readonly close?: boolean;
+  readonly expectedIncarnation?: StreamIncarnation;
+  /**
+   * retry identity stored with a producer receipt and compared when that exact producer append is retried.
+   * NOTE: use the structured submission form for submission and attempt ids because duplicate producer appends return from the stored receipt before dynamic preconditions run again.
+   */
+  readonly producerRetryMetadata?: ProducerRetryMetadata;
+  /**
+   * submission identity stored with the producer receipt and compared on exact retries.
+   * NOTE: strict stores require a matching `precondition` so the admission check commits with the append.
+   */
+  readonly submission?: ProducerSubmission;
+  /**
+   * marks a strict append as carrying no submission-owned records.
+   * NOTE: stores cannot inspect opaque bytes; set this only after the adapter has parsed the append body and proved every record is unowned.
+   */
+  readonly unownedAppend?: true;
+  readonly precondition?: AppendPrecondition;
 };
 
 export type AppendResult = {
@@ -83,6 +111,8 @@ export type AppendResult = {
   readonly producer?: ProducerAppendResult;
   readonly closed?: boolean;
   readonly appended?: boolean;
+  readonly offset?: Offset;
+  readonly incarnation: StreamIncarnation;
 };
 
 export type ProducerAppendOptions = {
@@ -149,6 +179,11 @@ export type GetFoldCheckpointOptions = {
 
 export type GetOptions = {
   readonly offset?: Offset;
+  readonly expectedIncarnation?: StreamIncarnation;
+  /**
+   * NOTE: set to false for live reads that must not perform metadata writes while they wait outside a serialized owner.
+   */
+  readonly renewTtl?: boolean;
 };
 
 export type GetResult = {
@@ -159,6 +194,7 @@ export type GetResult = {
   readonly etag: ETag;
   readonly contentType: string;
   readonly closed: boolean;
+  readonly incarnation: StreamIncarnation;
 };
 
 export type HeadResult = {
@@ -168,73 +204,10 @@ export type HeadResult = {
   readonly closed: boolean;
   readonly ttlSeconds?: number;
   readonly expiresAt?: string;
-};
-
-export type WaitResult = {
-  readonly messages: StreamMessage[];
-  readonly timedOut: boolean;
-  readonly closed?: boolean;
-};
-
-export type SqlPutOptions = PutOptions & {
-  readonly expectedIncarnation?: StreamIncarnation;
-  /**
-   * adapter-owned stream identity that must commit with create.
-   * NOTE: canonical transcript stores keep identity as storage metadata, not as bytes in the stream body.
-   */
-  readonly streamIdentityJson?: string;
-};
-
-export type SqlPutResult = PutResult & {
-  /**
-   * generation minted when the path is first created.
-   * NOTE: clients that retain offsets across delete and recreate must fence later reads and writes with this value.
-   */
   readonly incarnation: StreamIncarnation;
 };
 
-export type SqlAppendOptions = AppendOptions & {
-  readonly expectedIncarnation?: StreamIncarnation;
-  /**
-   * retry identity stored with a producer receipt and compared when that exact producer append is retried.
-   * NOTE: use the structured submission form for submission and attempt ids because duplicate producer appends return from the stored receipt before dynamic preconditions run again.
-   */
-  readonly producerRetryMetadata?: ProducerRetryMetadata;
-  /**
-   * submission identity stored with the producer receipt and compared on exact retries.
-   * NOTE: strict SQL stores require a matching `precondition` so the admission check commits with the append.
-   */
-  readonly submission?: ProducerSubmission;
-  /**
-   * marks a strict SQL append as carrying no submission-owned records.
-   * NOTE: strict SQL stores cannot inspect opaque bytes; set this only after the adapter has parsed the append body and proved every record is unowned.
-   */
-  readonly unownedAppend?: true;
-  readonly precondition?: AppendPrecondition;
-};
-
-export type SqlAppendResult = AppendResult & {
-  readonly offset?: Offset;
-  readonly incarnation: StreamIncarnation;
-};
-
-export type SqlGetOptions = GetOptions & {
-  readonly expectedIncarnation?: StreamIncarnation;
-  /**
-   * NOTE: set to false for live reads that must not perform metadata writes while they wait outside a serialized owner.
-   */
-  readonly renewTtl?: boolean;
-};
-
-export type SqlGetResult = GetResult & {
-  readonly incarnation: StreamIncarnation;
-};
-
-export type SqlHeadResult = HeadResult & {
-  readonly incarnation: StreamIncarnation;
-};
-
-export type SqlWaitOptions = {
+export type WaitOptions = {
   readonly expectedIncarnation?: StreamIncarnation;
   /**
    * NOTE: set to false for live waits that do not perform metadata writes while they wait outside a serialized owner.
@@ -242,6 +215,9 @@ export type SqlWaitOptions = {
   readonly renewTtl?: boolean;
 };
 
-export type SqlWaitResult = WaitResult & {
+export type WaitResult = {
+  readonly messages: StreamMessage[];
+  readonly timedOut: boolean;
+  readonly closed?: boolean;
   readonly incarnation: StreamIncarnation;
 };
