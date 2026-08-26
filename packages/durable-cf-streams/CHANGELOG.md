@@ -1,5 +1,21 @@
 # Changelog
 
+## [2.0.0](https://github.com/flbn/durable-cf-streams/compare/v1.0.1...v2.0.0) (2026-08-26)
+
+
+### ⚠ BREAKING CHANGES
+
+* **storage:** focus durable streams on sql storage ([#59](https://github.com/flbn/durable-cf-streams/issues/59))
+
+### Features
+
+* **storage:** focus durable streams on sql storage ([#59](https://github.com/flbn/durable-cf-streams/issues/59)) ([d9a5c23](https://github.com/flbn/durable-cf-streams/commit/d9a5c23a110319c13c0dee3314f198ab8483f7a9))
+
+
+### Bug Fixes
+
+* **streams:** classify sse error events ([#55](https://github.com/flbn/durable-cf-streams/issues/55)) ([d42d862](https://github.com/flbn/durable-cf-streams/commit/d42d862ae698bdca7b6073bb4407a6ace632ff38))
+
 ## [1.0.1](https://github.com/flbn/durable-cf-streams/compare/v1.0.0...v1.0.1) (2026-08-13)
 
 
