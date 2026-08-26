@@ -1,6 +1,6 @@
 # durable-cf-streams
 
-pure building blocks for durable streams on cloudflare. no framework, no opinions on http or runtime.
+bounded, incarnation-fenced durable streams for cloudflare sql storage. the package owns stream persistence and conversation-store semantics; the examples provide the http wiring.
 
 ## packages
 
@@ -8,25 +8,17 @@ pure building blocks for durable streams on cloudflare. no framework, no opinion
 
 ## examples
 
-each example tracks the full durable-streams conformance suite:
+each storage example tracks the full durable-streams conformance suite:
 
 - [`d1`](examples/d1) - d1 database backend
-- [`hono`](examples/hono) - hono router with memory store
-- [`itty`](examples/itty) - itty-router with memory store
-- [`kv`](examples/kv) - workers kv backend
-- [`memory`](examples/memory) - in-memory store (for durable objects)
-- [`r2`](examples/r2) - r2 bucket backend
 - [`sqlite`](examples/sqlite) - sqlite store (for durable objects with persistence)
 
 ## storage backends
 
 <!-- storage backend exports from packages/durable-cf-streams/src/storage/index.ts and packages/durable-cf-streams/package.json#exports -->
 
-- **MemoryStore** - in-memory, for durable objects without persistence
 - **SqliteStore** - sqlite via durable object storage with bounded chunk rows
 - **D1Store** - cloudflare d1 database with bounded chunk rows
-- **KVStore** - workers kv
-- **R2Store** - r2 bucket
 
 ## quick start
 

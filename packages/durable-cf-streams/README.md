@@ -1,6 +1,6 @@
 # durable-cf-streams
 
-building blocks for [durable streams](https://github.com/durable-streams/durable-streams) on cloudflare. storage backends and utilities. the idea is that you can borrow utilities and wire up http (or whatever) however you want.
+bounded SQL storage for [durable streams](https://github.com/durable-streams/durable-streams) on cloudflare. the package owns persistence, producer fencing, incarnation checks, bounded reads, and fold checkpoints while callers own transport and admission policy.
 
 ## install
 
@@ -13,42 +13,57 @@ pnpm add durable-cf-streams
 <!-- storage backend exports from packages/durable-cf-streams/src/storage/index.ts and packages/durable-cf-streams/package.json#exports -->
 
 ```typescript
-import { MemoryStore } from "durable-cf-streams/storage/memory";
-import { SqliteStore } from "durable-cf-streams/storage/sqlite";
-import { D1Store } from "durable-cf-streams/storage/d1";
-import { KVStore } from "durable-cf-streams/storage/kv";
-import { R2Store } from "durable-cf-streams/storage/r2";
+import {
+  SqliteStore,
+  createStrictSqliteStore,
+} from "durable-cf-streams/storage/sqlite";
+import { D1Store, createStrictD1Store } from "durable-cf-streams/storage/d1";
 
-// in-memory (for durable objects without persistence)
-const store = new MemoryStore();
-
-// sqlite (for durable objects with persistence and bounded chunk rows)
+// durable object sqlite with bounded chunk rows
 const store = new SqliteStore(state.storage);
 store.initialize(); // creates tables
+
+// sqlite for canonical transcripts: require an acquired producer before data writes
+const strictStore = createStrictSqliteStore(state.storage);
+strictStore.initialize();
 
 // d1 database with bounded chunk rows
 const store = new D1Store(env.DB);
 await store.initialize(); // creates tables
 
-// workers kv
-const store = new KVStore(env.KV);
-
-// r2 bucket
-const store = new R2Store(env.BUCKET);
+// d1 for canonical transcripts: require an acquired producer before data writes
+const strictStore = createStrictD1Store(env.DB);
+await strictStore.initialize();
 ```
 
-## streamstore interface
+`SqliteStore` and `D1Store` keep bounded append bytes in chunk rows while the authoritative stream row owns identity, incarnation, offsets, and producer state.
+They use a breaking schema and do not migrate old `streams.data` rows.
+Operational limits and invariants are documented beside the store options and interface methods that enforce them.
+SQLite and D1 fold checkpoints use bounded, surrogate-safe string chunks with independent `maxCheckpointStringLength` and `maxCheckpointChunks` ceilings. Both stores reject configurations whose aggregate ceiling exceeds the atomic transaction's row budget.
+
+## storage interface
+
+<!-- public StreamStore interface from packages/durable-cf-streams/src/storage/interface.ts -->
+
+`D1Store` and `SqliteStore` implement one strong stream contract:
 
 ```typescript
 interface StreamStore {
+  readonly producerClaimsRequired: boolean;
   put(path: string, options: PutOptions): Promise<PutResult>;
   append(path: string, data: Uint8Array, options?: AppendOptions): Promise<AppendResult>;
   get(path: string, options?: GetOptions): Promise<GetResult>;
   head(path: string): Promise<HeadResult | null>;
   delete(path: string): Promise<void>;
-  has(path: string): boolean;
-  waitForData(path: string, offset: string, timeoutMs: number): Promise<WaitResult>;
+  has(path: string): boolean | Promise<boolean>;
+  waitForData(path: string, offset: string, timeoutMs: number, options?: WaitOptions): Promise<WaitResult>;
   formatResponse(path: string, messages: StreamMessage[]): Uint8Array;
+  acquireProducer(path: string, producerId: string): Promise<ProducerClaim>;
+  getStreamStorageState(path: string): Promise<StreamStorageState | null>;
+  getAppendEndOffset(path: string, appendIndex: number, incarnation?: StreamIncarnation): Promise<Offset | null>;
+  readAppendBatches(path: string, startAppendIndex: number, limit: number, incarnation?: StreamIncarnation, maxBytes?: number): Promise<readonly StreamAppendBatch[]>;
+  putFoldCheckpoint(path: string, checkpoint: FoldCheckpoint): Promise<void>;
+  getFoldCheckpoint(path: string, options?: GetFoldCheckpointOptions): Promise<FoldCheckpoint | null>;
 }
 ```
 
@@ -61,21 +76,24 @@ compatible with the [durable streams protocol](https://github.com/durable-stream
 ```typescript
 import {
   // header constants
-  STREAM_OFFSET_HEADER,     // "Stream-Next-Offset"
-  STREAM_CURSOR_HEADER,     // "Stream-Cursor"
-  STREAM_UP_TO_DATE_HEADER, // "Stream-Up-To-Date"
-  STREAM_SEQ_HEADER,        // "Stream-Seq"
-  STREAM_TTL_HEADER,        // "Stream-TTL"
-  STREAM_EXPIRES_AT_HEADER, // "Stream-Expires-At"
+  STREAM_OFFSET_HEADER,         // "Stream-Next-Offset"
+  STREAM_CURSOR_HEADER,         // "Stream-Cursor"
+  STREAM_UP_TO_DATE_HEADER,     // "Stream-Up-To-Date"
+  STREAM_INCARNATION_HEADER,    // "Stream-Incarnation"
+  STREAM_IF_INCARNATION_HEADER, // "Stream-If-Incarnation"
+  STREAM_SEQ_HEADER,            // "Stream-Seq"
+  STREAM_TTL_HEADER,            // "Stream-TTL"
+  STREAM_EXPIRES_AT_HEADER,     // "Stream-Expires-At"
   STREAM_SSE_DATA_ENCODING_HEADER, // "Stream-SSE-Data-Encoding"
-  STREAM_CLOSED_HEADER,     // "Stream-Closed"
-  STREAM_FORKED_FROM_HEADER, // "Stream-Forked-From"
-  STREAM_FORK_OFFSET_HEADER, // "Stream-Fork-Offset"
+  STREAM_CLOSED_HEADER,         // "Stream-Closed"
+  STREAM_FORKED_FROM_HEADER,    // "Stream-Forked-From"
+  STREAM_FORK_OFFSET_HEADER,    // "Stream-Fork-Offset"
   STREAM_FORK_SUB_OFFSET_HEADER, // "Stream-Fork-Sub-Offset"
   RESERVED_CONTROL_PATH_SEGMENT, // "__ds"
-  PRODUCER_ID_HEADER,       // "Producer-Id"
-  PRODUCER_EPOCH_HEADER,    // "Producer-Epoch"
-  PRODUCER_SEQ_HEADER,      // "Producer-Seq"
+  PRODUCER_ID_HEADER,           // "Producer-Id"
+  PRODUCER_EPOCH_HEADER,        // "Producer-Epoch"
+  PRODUCER_SEQ_HEADER,          // "Producer-Seq"
+  PRODUCER_RETRY_METADATA_HEADER, // "Producer-Retry-Metadata"
   PRODUCER_EXPECTED_SEQ_HEADER, // "Producer-Expected-Seq"
   PRODUCER_RECEIVED_SEQ_HEADER, // "Producer-Received-Seq"
   CACHE_CONTROL_HEADER,     // "Cache-Control"
@@ -98,6 +116,7 @@ import {
   SSE_OFFSET_FIELD, // "streamNextOffset"
   SSE_CURSOR_FIELD, // "streamCursor"
   SSE_CLOSED_FIELD, // "streamClosed"
+  SSE_INCARNATION_FIELD, // "streamIncarnation"
   SSE_COMPATIBLE_CONTENT_TYPES,
 
   // path encoding
@@ -123,11 +142,13 @@ import {
   OffsetSchema,
   ProducerStateMapSchema,
   ProducerStateSchema,
+  StreamIncarnationSchema,
   type Cursor,
   type ETag,
   type Offset,
   type ProducerState,
   type ProducerStateMap,
+  type StreamIncarnation,
 } from "durable-cf-streams";
 ```
 
@@ -159,6 +180,7 @@ import {
   parseETag,
   processJsonAppend,
   formatJsonResponse,
+  formatSSEControl,
   validateJsonCreate,
   encodeSSEData,
   encodeBase64Data,
@@ -188,8 +210,11 @@ import {
   SequenceConflictError,
   StreamClosedError,
   StreamConflictError,
+  type StreamErrorEventData,
   StreamGoneError,
   StreamNotFoundError,
+  streamErrorEventData,
+  streamErrorEventJson,
   isStreamError,
   streamErrorHeaders,
   streamErrorStatus,
@@ -215,6 +240,7 @@ if (isStreamError(error)) {
 import { SqliteStore } from "durable-cf-streams/storage/sqlite";
 import {
   normalizeContentType,
+  STREAM_INCARNATION_HEADER,
   STREAM_OFFSET_HEADER,
 } from "durable-cf-streams";
 
@@ -242,6 +268,7 @@ export class StreamDO extends DurableObject {
       return new Response(null, {
         status: result.created ? 201 : 200,
         headers: {
+          [STREAM_INCARNATION_HEADER]: result.incarnation,
           [STREAM_OFFSET_HEADER]: result.nextOffset,
           "Content-Type": result.contentType,
         },

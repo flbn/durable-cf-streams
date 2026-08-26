@@ -1,41 +1,66 @@
 import { DurableObject } from "cloudflare:workers";
-import type { Offset, StreamStore } from "durable-cf-streams";
+import {
+  type ConversationRecord,
+  type ConversationStreamStore,
+  ConversationStreamStoreError,
+} from "@flue/runtime/adapter";
+import type {
+  AppendPrecondition,
+  ConversationStore,
+  Offset,
+} from "durable-cf-streams";
 import {
   CACHE_CONTROL_HEADER,
+  CONVERSATION_MAX_BATCH_STRING_LENGTH,
   calculateCursor,
   encodeBase64Data,
-  generateResponseCursor,
   HEAD_CACHE_CONTROL_VALUE,
   normalizeContentType,
   SSE_CACHE_CONTROL_VALUE,
-  SSE_CLOSED_FIELD,
-  SSE_CURSOR_FIELD,
-  SSE_OFFSET_FIELD,
   STREAM_CURSOR_HEADER,
   STREAM_OFFSET_HEADER,
   STREAM_SEQ_HEADER,
   STREAM_SSE_DATA_ENCODING_HEADER,
   STREAM_UP_TO_DATE_HEADER,
+  StreamConflictError,
   streamErrorEventJson,
 } from "durable-cf-streams";
-import { SqliteStore } from "durable-cf-streams/storage/sqlite";
+import {
+  createStrictSqliteStore,
+  SqliteStore,
+} from "durable-cf-streams/storage/sqlite";
+import {
+  conversationContractErrorResponse,
+  createConversationContractStore,
+  createTypedConversationContractStore,
+  handleConversationContractRequest,
+  UPSTREAM_CONVERSATION_STORE_CONTRACT_ROUTE_PREFIX,
+} from "../../conversation-store-contract-routes.js";
+import {
+  CONVERSATION_SUBMISSION_CONTRACT_SCHEMA,
+  conversationSubmissionAuthorizationQuery,
+} from "../../conversation-submission-contract.js";
 import {
   appendResponse,
   createAsyncQueue,
+  createSSEControlSender,
   createSSEWriter,
+  handleLongPollResponse,
   isReservedControlPath,
   isStreamClosedRequest,
   LIVE_WAIT_TIMEOUT_MS,
   mapError,
+  parseExpectedIncarnation,
   parseForkOptions,
   parseProducerOptions,
+  parseProducerRetryIdentity,
   parsePutContentType,
   parseTtlAndExpires,
   pumpSSEStream,
   reservedControlResponse,
   resolveReadRequest,
+  type SendSSEControl,
   type SSEDataEncoding,
-  streamClosedHeaders,
   streamMetadataHeaders,
   tailOffsetCacheHeaders,
   withProtocolHeaders,
@@ -45,6 +70,10 @@ type Env = {
   STREAMS: DurableObjectNamespace<StreamDO>;
 };
 
+const CONTRACT_MAX_BATCH_STRING_LENGTH = 256;
+const CONTRACT_MAX_CHUNK_BYTES = 64;
+const CONTRACT_MAX_ENCODED_BATCH_BYTES = CONTRACT_MAX_BATCH_STRING_LENGTH * 3;
+const CONTRACT_MAX_READ_BYTES = 200;
 export default {
   fetch(request: Request, env: Env): Promise<Response> {
     const id = env.STREAMS.idFromName("global");
@@ -55,15 +84,180 @@ export default {
 };
 
 export class StreamDO extends DurableObject<Env> {
-  private readonly store: StreamStore;
+  private readonly store: SqliteStore;
+  private readonly upstreamStrictStore: SqliteStore;
+  private readonly conversationStore: ConversationStore<unknown>;
+  private readonly upstreamConversationStore: ConversationStreamStore;
+  private readonly contractSql: SqlStorage;
   private readonly appendQueue = createAsyncQueue();
 
   constructor(state: DurableObjectState, env: Env) {
     super(state, env);
+    this.contractSql = state.storage.sql;
+    this.contractSql.exec(CONVERSATION_SUBMISSION_CONTRACT_SCHEMA);
+    this.contractSql.exec(
+      "CREATE TABLE IF NOT EXISTS conversation_contract_blocked_submissions (submission_id TEXT PRIMARY KEY)"
+    );
+    const submissionPrecondition = sqliteSubmissionPrecondition(
+      this.contractSql
+    );
     const sqliteStore = new SqliteStore(state.storage);
     sqliteStore.initialize();
     this.store = sqliteStore;
+    const strictStore = createStrictSqliteStore(state.storage, {
+      maxAppendBytes: CONTRACT_MAX_ENCODED_BATCH_BYTES,
+      maxChunkBytes: CONTRACT_MAX_CHUNK_BYTES,
+      maxReadBytes: CONTRACT_MAX_READ_BYTES,
+    });
+    strictStore.initialize();
+    this.conversationStore = createConversationContractStore(strictStore, {
+      maxBatchStringLength: CONTRACT_MAX_BATCH_STRING_LENGTH,
+      createFailure: conversationStoreFailure,
+      isFailure: isConversationStoreFailure,
+      submissionPrecondition,
+    });
+    this.upstreamStrictStore = createStrictSqliteStore(state.storage);
+    this.upstreamStrictStore.initialize();
+    this.upstreamConversationStore =
+      createTypedConversationContractStore<ConversationRecord>(
+        this.upstreamStrictStore,
+        {
+          maxBatchStringLength: CONVERSATION_MAX_BATCH_STRING_LENGTH,
+          createFailure: conversationStoreFailure,
+          isFailure: isConversationStoreFailure,
+          submissionPrecondition,
+        }
+      );
   }
+
+  private readonly blockSubmission = (submissionId: string): Promise<void> => {
+    this.contractSql.exec(
+      "INSERT OR IGNORE INTO conversation_contract_blocked_submissions (submission_id) VALUES (?)",
+      submissionId
+    );
+    return Promise.resolve();
+  };
+
+  private readonly clearSubmissions = (): Promise<void> => {
+    this.contractSql.exec("DELETE FROM conversation_contract_submissions");
+    this.contractSql.exec(
+      "DELETE FROM conversation_contract_blocked_submissions"
+    );
+    return Promise.resolve();
+  };
+
+  private readonly submissionOperation = (
+    operation: string,
+    args: readonly unknown[]
+  ): Promise<unknown> => {
+    switch (operation) {
+      case "admitDirect": {
+        const input = args[0] as {
+          readonly agent: string;
+          readonly id: string;
+          readonly submissionId: string;
+        };
+        this.contractSql.exec(
+          `INSERT INTO conversation_contract_submissions
+           (submission_id, agent_name, instance_id, status)
+           VALUES (?, ?, ?, 'queued')
+           ON CONFLICT(submission_id) DO NOTHING`,
+          input.submissionId,
+          input.agent,
+          input.id
+        );
+        return Promise.resolve({ submissionId: input.submissionId });
+      }
+      case "markSubmissionCanonicalReady": {
+        const submissionId = args[0] as string;
+        this.contractSql.exec(
+          "UPDATE conversation_contract_submissions SET canonical_ready = 1 WHERE submission_id = ? AND status = 'queued'",
+          submissionId
+        );
+        return Promise.resolve({ submissionId });
+      }
+      case "claimSubmission": {
+        const claim = args[0] as {
+          readonly attemptId: string;
+          readonly submissionId: string;
+        };
+        this.contractSql.exec(
+          "UPDATE conversation_contract_submissions SET status = 'running', attempt_id = ? WHERE submission_id = ? AND status = 'queued' AND canonical_ready = 1",
+          claim.attemptId,
+          claim.submissionId
+        );
+        return Promise.resolve({
+          submissionId: claim.submissionId,
+          status: "running",
+        });
+      }
+      case "reserveSubmissionSettlement": {
+        const attempt = args[0] as {
+          readonly attemptId: string;
+          readonly submissionId: string;
+        };
+        const settlement = args[1] as {
+          readonly record: unknown;
+          readonly recordId: string;
+        };
+        this.contractSql.exec(
+          `UPDATE conversation_contract_submissions
+           SET status = 'terminalizing', settlement_record_id = ?, settlement_record = ?
+           WHERE submission_id = ? AND attempt_id = ? AND status = 'running'`,
+          settlement.recordId,
+          JSON.stringify(settlement.record),
+          attempt.submissionId,
+          attempt.attemptId
+        );
+        return Promise.resolve(true);
+      }
+      case "claimJoinableSubmissions": {
+        const host = args[0] as {
+          readonly attemptId: string;
+          readonly submissionId: string;
+        };
+        const agentName = args[1] as string;
+        this.contractSql.exec(
+          `UPDATE conversation_contract_submissions
+           SET status = 'joining', joined_into = ?, attempt_id = ?
+           WHERE status = 'queued' AND canonical_ready = 1 AND agent_name = ?
+           AND instance_id = (SELECT instance_id FROM conversation_contract_submissions WHERE submission_id = ?)
+           AND submission_id <> ?`,
+          host.submissionId,
+          host.attemptId,
+          agentName,
+          host.submissionId,
+          host.submissionId
+        );
+        const rows = this.contractSql
+          .exec(
+            "SELECT submission_id FROM conversation_contract_submissions WHERE joined_into = ? AND status = 'joining' ORDER BY submission_id",
+            host.submissionId
+          )
+          .toArray() as { readonly submission_id: string }[];
+        return Promise.resolve(
+          rows.map((row) => ({
+            submissionId: row.submission_id,
+            status: "joining",
+          }))
+        );
+      }
+      case "finalizeJoinedSubmission": {
+        const host = args[0] as { readonly submissionId: string };
+        const deliveryId = args[1] as string;
+        this.contractSql.exec(
+          "UPDATE conversation_contract_submissions SET status = 'joined' WHERE submission_id = ? AND joined_into = ? AND status = 'joining'",
+          deliveryId,
+          host.submissionId
+        );
+        return Promise.resolve(true);
+      }
+      default:
+        return Promise.reject(
+          new Error(`unsupported submission contract operation: ${operation}`)
+        );
+    }
+  };
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
@@ -72,6 +266,34 @@ export class StreamDO extends DurableObject<Env> {
     try {
       if (isReservedControlPath(path)) {
         return withProtocolHeaders(reservedControlResponse());
+      }
+      const upstreamContractResponse = await handleConversationContractRequest(
+        this.upstreamConversationStore,
+        {
+          clearSubmissions: this.clearSubmissions,
+          deleteStream: (contractPath) =>
+            this.upstreamStrictStore.delete(contractPath),
+          submissionOperation: this.submissionOperation,
+        },
+        request,
+        url,
+        UPSTREAM_CONVERSATION_STORE_CONTRACT_ROUTE_PREFIX
+      );
+      if (upstreamContractResponse !== null) {
+        return withProtocolHeaders(upstreamContractResponse);
+      }
+      const contractResponse = await handleConversationContractRequest(
+        this.conversationStore,
+        {
+          blockSubmission: this.blockSubmission,
+          clearSubmissions: this.clearSubmissions,
+          submissionOperation: this.submissionOperation,
+        },
+        request,
+        url
+      );
+      if (contractResponse !== null) {
+        return withProtocolHeaders(contractResponse);
       }
 
       switch (request.method) {
@@ -91,7 +313,9 @@ export class StreamDO extends DurableObject<Env> {
           );
       }
     } catch (error) {
-      return withProtocolHeaders(mapError(error));
+      return withProtocolHeaders(
+        conversationContractErrorResponse(error) ?? mapError(error)
+      );
     }
   }
 
@@ -111,6 +335,7 @@ export class StreamDO extends DurableObject<Env> {
 
     const result = await this.store.put(path, {
       contentType,
+      expectedIncarnation: parseExpectedIncarnation(request),
       ttlSeconds: ttlResult.ttlSeconds,
       expiresAt: ttlResult.expiresAt,
       data: data.length > 0 ? data : undefined,
@@ -124,7 +349,7 @@ export class StreamDO extends DurableObject<Env> {
     const headers: Record<string, string> = {
       [STREAM_OFFSET_HEADER]: result.nextOffset,
       "Content-Type": result.contentType,
-      ...streamClosedHeaders(result.closed),
+      ...streamMetadataHeaders(result),
     };
     if (result.created) {
       headers.Location = request.url.split("?")[0];
@@ -156,7 +381,9 @@ export class StreamDO extends DurableObject<Env> {
             ? normalizeContentType(contentType)
             : undefined,
         close,
+        expectedIncarnation: parseExpectedIncarnation(request),
         producer,
+        ...parseProducerRetryIdentity(request),
         seq,
       })
     );
@@ -182,13 +409,15 @@ export class StreamDO extends DurableObject<Env> {
       return readRequest.error;
     }
     const { offset, isTail, liveMode } = readRequest;
+    const expectedIncarnation = parseExpectedIncarnation(request);
 
     if (liveMode.mode === "sse" && offset !== undefined) {
       return this.handleSSE(
         path,
         offset,
         cursorParam ?? undefined,
-        liveMode.encoding
+        liveMode.encoding,
+        expectedIncarnation
       );
     }
 
@@ -197,20 +426,28 @@ export class StreamDO extends DurableObject<Env> {
         path,
         offset,
         cursorParam ?? undefined,
-        ifNoneMatch ?? undefined
+        ifNoneMatch ?? undefined,
+        expectedIncarnation
       );
     }
 
-    return await this.handleSimpleGet(path, offset, ifNoneMatch, isTail);
+    return await this.handleSimpleGet(
+      path,
+      offset,
+      ifNoneMatch,
+      isTail,
+      expectedIncarnation
+    );
   }
 
   private async handleSimpleGet(
     path: string,
     offset: Offset | undefined,
     ifNoneMatch: string | null,
-    isTailOffset: boolean
+    isTailOffset: boolean,
+    expectedIncarnation: ReturnType<typeof parseExpectedIncarnation>
   ): Promise<Response> {
-    const result = await this.store.get(path, { offset });
+    const result = await this.store.get(path, { offset, expectedIncarnation });
 
     if (ifNoneMatch && result.etag === ifNoneMatch) {
       return new Response(null, {
@@ -219,8 +456,8 @@ export class StreamDO extends DurableObject<Env> {
           ETag: result.etag,
           [STREAM_OFFSET_HEADER]: result.nextOffset,
           [STREAM_CURSOR_HEADER]: result.cursor,
-          [STREAM_UP_TO_DATE_HEADER]: "true",
-          ...streamClosedHeaders(result.closed),
+          [STREAM_UP_TO_DATE_HEADER]: result.upToDate ? "true" : "false",
+          ...streamMetadataHeaders(result),
           ...tailOffsetCacheHeaders(isTailOffset),
         },
       });
@@ -236,7 +473,7 @@ export class StreamDO extends DurableObject<Env> {
         [STREAM_OFFSET_HEADER]: result.nextOffset,
         [STREAM_CURSOR_HEADER]: result.cursor,
         [STREAM_UP_TO_DATE_HEADER]: result.upToDate ? "true" : "false",
-        ...streamClosedHeaders(result.closed),
+        ...streamMetadataHeaders(result),
         ...tailOffsetCacheHeaders(isTailOffset),
       },
     });
@@ -246,9 +483,14 @@ export class StreamDO extends DurableObject<Env> {
     path: string,
     offset: Offset,
     clientCursor?: string,
-    encoding?: SSEDataEncoding
+    encoding?: SSEDataEncoding,
+    expectedIncarnation?: ReturnType<typeof parseExpectedIncarnation>
   ): Response {
-    const state = { currentOffset: offset, cancelled: false };
+    const state = {
+      currentOffset: offset,
+      cancelled: false,
+      expectedIncarnation,
+    };
 
     const stream = new ReadableStream({
       start: (controller) => {
@@ -275,32 +517,17 @@ export class StreamDO extends DurableObject<Env> {
 
   private async runSSELoop(
     path: string,
-    state: { currentOffset: Offset; cancelled: boolean },
+    state: {
+      currentOffset: Offset;
+      cancelled: boolean;
+      expectedIncarnation?: ReturnType<typeof parseExpectedIncarnation>;
+    },
     clientCursor: string | undefined,
     encoding: SSEDataEncoding | undefined,
     controller: ReadableStreamDefaultController<Uint8Array>
   ): Promise<void> {
     const sse = createSSEWriter(controller);
-
-    const sendControl = (nextOffset: Offset, closed = false) => {
-      const cursor = generateResponseCursor(clientCursor);
-      sse.send(
-        "control",
-        JSON.stringify(
-          closed
-            ? {
-                [SSE_OFFSET_FIELD]: nextOffset,
-                upToDate: true,
-                [SSE_CLOSED_FIELD]: true,
-              }
-            : {
-                [SSE_CURSOR_FIELD]: cursor,
-                [SSE_OFFSET_FIELD]: nextOffset,
-                upToDate: true,
-              }
-        )
-      );
-    };
+    const sendControl = createSSEControlSender(sse, clientCursor);
 
     const sendData = (data: Uint8Array, _contentType: string) => {
       sse.send(
@@ -332,8 +559,12 @@ export class StreamDO extends DurableObject<Env> {
 
   private async processSSEStream(
     path: string,
-    state: { currentOffset: Offset; cancelled: boolean },
-    sendControl: (offset: Offset, closed?: boolean) => void,
+    state: {
+      currentOffset: Offset;
+      cancelled: boolean;
+      expectedIncarnation?: ReturnType<typeof parseExpectedIncarnation>;
+    },
+    sendControl: SendSSEControl,
     sendData: (data: Uint8Array, contentType: string) => void
   ): Promise<void> {
     await pumpSSEStream(
@@ -350,112 +581,17 @@ export class StreamDO extends DurableObject<Env> {
     path: string,
     offset: Offset,
     clientCursor?: string,
-    ifNoneMatch?: string
+    ifNoneMatch?: string,
+    expectedIncarnation?: ReturnType<typeof parseExpectedIncarnation>
   ): Promise<Response> {
-    const initial = await this.store.get(path, { offset });
-
-    if (initial.messages.length > 0) {
-      const body = this.store.formatResponse(path, initial.messages);
-      return new Response(body, {
-        status: 200,
-        headers: {
-          "Content-Type": initial.contentType,
-          ETag: initial.etag,
-          [STREAM_OFFSET_HEADER]: initial.nextOffset,
-          [STREAM_CURSOR_HEADER]: generateResponseCursor(clientCursor),
-          [STREAM_UP_TO_DATE_HEADER]: "true",
-          ...streamClosedHeaders(initial.closed),
-        },
-      });
-    }
-
-    if (ifNoneMatch && initial.etag === ifNoneMatch) {
-      return new Response(null, {
-        status: 304,
-        headers: {
-          ETag: initial.etag,
-          [STREAM_OFFSET_HEADER]: initial.nextOffset,
-          [STREAM_CURSOR_HEADER]: generateResponseCursor(clientCursor),
-          [STREAM_UP_TO_DATE_HEADER]: "true",
-          ...streamClosedHeaders(initial.closed),
-        },
-      });
-    }
-
-    if (initial.closed) {
-      return new Response(null, {
-        status: 204,
-        headers: {
-          ETag: initial.etag,
-          [STREAM_OFFSET_HEADER]: initial.nextOffset,
-          [STREAM_CURSOR_HEADER]: generateResponseCursor(clientCursor),
-          [STREAM_UP_TO_DATE_HEADER]: "true",
-          ...streamClosedHeaders(initial.closed),
-        },
-      });
-    }
-
-    const wait = await this.store.waitForData(
+    return await handleLongPollResponse(
+      this.store,
       path,
       offset,
-      LIVE_WAIT_TIMEOUT_MS
+      clientCursor,
+      ifNoneMatch,
+      expectedIncarnation
     );
-
-    if (wait.timedOut) {
-      const current = await this.store.get(path, { offset });
-      if (current.messages.length > 0) {
-        const body = this.store.formatResponse(path, current.messages);
-        return new Response(body, {
-          status: 200,
-          headers: {
-            "Content-Type": current.contentType,
-            ETag: current.etag,
-            [STREAM_OFFSET_HEADER]: current.nextOffset,
-            [STREAM_CURSOR_HEADER]: generateResponseCursor(clientCursor),
-            [STREAM_UP_TO_DATE_HEADER]: "true",
-            ...streamClosedHeaders(current.closed),
-          },
-        });
-      }
-
-      return new Response(null, {
-        status: 204,
-        headers: {
-          ETag: current.etag,
-          [STREAM_OFFSET_HEADER]: current.nextOffset,
-          [STREAM_CURSOR_HEADER]: generateResponseCursor(clientCursor),
-          [STREAM_UP_TO_DATE_HEADER]: "true",
-          ...streamClosedHeaders(current.closed),
-        },
-      });
-    }
-
-    const result = await this.store.get(path, { offset });
-    if (result.messages.length === 0) {
-      return new Response(null, {
-        status: 204,
-        headers: {
-          ETag: result.etag,
-          [STREAM_OFFSET_HEADER]: result.nextOffset,
-          [STREAM_CURSOR_HEADER]: generateResponseCursor(clientCursor),
-          [STREAM_UP_TO_DATE_HEADER]: "true",
-          ...streamClosedHeaders(result.closed),
-        },
-      });
-    }
-    const body = this.store.formatResponse(path, result.messages);
-
-    return new Response(body, {
-      status: 200,
-      headers: {
-        "Content-Type": result.contentType,
-        ETag: result.etag,
-        [STREAM_OFFSET_HEADER]: result.nextOffset,
-        [STREAM_CURSOR_HEADER]: generateResponseCursor(clientCursor),
-        [STREAM_UP_TO_DATE_HEADER]: "true",
-        ...streamClosedHeaders(result.closed),
-      },
-    });
   }
 
   private async handleHead(path: string): Promise<Response> {
@@ -488,3 +624,29 @@ export class StreamDO extends DurableObject<Env> {
     return new Response(null, { status: 204 });
   }
 }
+
+const sqliteSubmissionPrecondition =
+  (sql: SqlStorage) =>
+  (
+    input: Parameters<typeof conversationSubmissionAuthorizationQuery>[0]
+  ): AppendPrecondition => {
+    const query = conversationSubmissionAuthorizationQuery(input);
+    return {
+      kind: "sync",
+      assert() {
+        const row = sql.exec(query.sql, ...query.bindings).toArray()[0];
+        if (row === undefined) {
+          throw new StreamConflictError(
+            "submission is no longer admissible for this stream"
+          );
+        }
+      },
+    };
+  };
+
+const conversationStoreFailure = (
+  input: ConstructorParameters<typeof ConversationStreamStoreError>[0]
+): Error => new ConversationStreamStoreError(input);
+
+const isConversationStoreFailure = (error: unknown): boolean =>
+  error instanceof ConversationStreamStoreError;

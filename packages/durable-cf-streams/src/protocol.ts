@@ -1,6 +1,18 @@
+import {
+  SSE_CLOSED_FIELD,
+  SSE_CURSOR_FIELD,
+  SSE_INCARNATION_FIELD,
+  SSE_OFFSET_FIELD,
+} from "./const.js";
+import { generateResponseCursor } from "./cursor.js";
 import { InvalidJsonError } from "./errors.js";
 import { ETagSchema, OffsetSchema } from "./schema.js";
-import type { ETag, Offset, StreamMetadata } from "./types.js";
+import type {
+  ETag,
+  Offset,
+  StreamIncarnation,
+  StreamMetadata,
+} from "./types.js";
 
 export type ExpirationInfo = {
   readonly ttlSeconds?: number;
@@ -72,6 +84,35 @@ export const encodeBase64Data = (data: Uint8Array): string => {
     binary += String.fromCharCode(...data.subarray(offset, offset + 0x80_00));
   }
   return btoa(binary);
+};
+
+export const formatSSEControl = (
+  clientCursor: string | undefined,
+  nextOffset: Offset,
+  incarnation: StreamIncarnation | undefined,
+  closed = false,
+  upToDate = true
+): string => {
+  const cursor = generateResponseCursor(clientCursor);
+  return JSON.stringify(
+    closed
+      ? {
+          [SSE_OFFSET_FIELD]: nextOffset,
+          ...(incarnation === undefined
+            ? {}
+            : { [SSE_INCARNATION_FIELD]: incarnation }),
+          upToDate,
+          [SSE_CLOSED_FIELD]: true,
+        }
+      : {
+          [SSE_CURSOR_FIELD]: cursor,
+          [SSE_OFFSET_FIELD]: nextOffset,
+          ...(incarnation === undefined
+            ? {}
+            : { [SSE_INCARNATION_FIELD]: incarnation }),
+          upToDate,
+        }
+  );
 };
 
 export const validateTTL = (ttl: string): number | null => {

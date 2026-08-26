@@ -1,6 +1,7 @@
 import { Schema } from "effect";
 
 const OFFSET_REGEX = /^[0-9a-f]{16}_[0-9a-f]{16}$/;
+const STREAM_INCARNATION_REGEX = /^inc_[0-9A-HJKMNP-TV-Z]{26}$/;
 
 const nonEmptyString = (name: string) =>
   Schema.String.pipe(
@@ -43,6 +44,17 @@ export type Cursor = Schema.Schema.Type<typeof CursorSchema>;
 
 export const ETagSchema = Schema.String.pipe(Schema.brand("ETag"));
 export type ETag = Schema.Schema.Type<typeof ETagSchema>;
+
+export const StreamIncarnationSchema = Schema.String.pipe(
+  Schema.filter(
+    (value) =>
+      STREAM_INCARNATION_REGEX.test(value) || "Expected stream incarnation"
+  ),
+  Schema.brand("StreamIncarnation")
+);
+export type StreamIncarnation = Schema.Schema.Type<
+  typeof StreamIncarnationSchema
+>;
 
 export const ProducerStateSchema = Schema.Struct({
   epoch: nonNegativeSafeInteger("producer epoch"),

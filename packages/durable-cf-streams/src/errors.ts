@@ -95,6 +95,15 @@ export class InvalidOffsetError extends Error {
   }
 }
 
+export class InvalidIncarnationError extends Error {
+  readonly _tag = "InvalidIncarnationError" as const;
+
+  constructor(incarnation: string) {
+    super(`Invalid stream incarnation: ${incarnation}`);
+    this.name = "InvalidIncarnationError";
+  }
+}
+
 export class InvalidProducerError extends Error {
   readonly _tag = "InvalidProducerError" as const;
 
@@ -157,6 +166,7 @@ export type StreamError =
   | SequenceConflictError
   | ContentTypeMismatchError
   | InvalidJsonError
+  | InvalidIncarnationError
   | InvalidOffsetError
   | InvalidProducerError
   | ProducerSequenceConflictError
@@ -178,6 +188,7 @@ const streamErrorTags = new Set<StreamError["_tag"]>([
   "SequenceConflictError",
   "ContentTypeMismatchError",
   "InvalidJsonError",
+  "InvalidIncarnationError",
   "InvalidOffsetError",
   "InvalidProducerError",
   "ProducerSequenceConflictError",
@@ -205,6 +216,7 @@ export const streamErrorStatus = Match.type<StreamError>().pipe(
   ),
   Match.tag(
     "InvalidJsonError",
+    "InvalidIncarnationError",
     "InvalidOffsetError",
     "InvalidProducerError",
     () => 400
@@ -235,6 +247,7 @@ export const streamErrorHeaders: (
     "SequenceConflictError",
     "ContentTypeMismatchError",
     "InvalidJsonError",
+    "InvalidIncarnationError",
     "InvalidOffsetError",
     "InvalidProducerError",
     "PayloadTooLargeError",

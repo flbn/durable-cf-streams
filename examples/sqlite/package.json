@@ -4,12 +4,14 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "check": "tsc --noEmit && tsc -p tsconfig.contract.json --noEmit",
     "dev": "wrangler dev",
     "test": "vitest run",
     "types": "wrangler types"
   },
   "devDependencies": {
     "@durable-streams/server-conformance-tests": "catalog:",
+    "@flue/runtime": "catalog:",
     "vitest": "catalog:",
     "wrangler": "catalog:"
   },

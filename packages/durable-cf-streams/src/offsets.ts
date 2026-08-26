@@ -37,6 +37,44 @@ export const formatOffset = (seq: number, pos: number): Offset => {
   return OffsetSchema.make(`${seqHex}_${posHex}`);
 };
 
+const CONVERSATION_BATCH_OFFSET_REGEX = /^\d+_(\d+)$/;
+const CONVERSATION_OFFSET_COMPONENT_PAD = 16;
+const CONVERSATION_ZERO_COMPONENT = "0".repeat(
+  CONVERSATION_OFFSET_COMPONENT_PAD
+);
+
+/**
+ * formats a zero-based batch sequence with the conversation adapter's decimal offset shape.
+ */
+export const formatConversationBatchOffset = (sequence: number): string => {
+  if (sequence === -1) {
+    return SENTINEL_OFFSET;
+  }
+  assertBatchSequence(sequence);
+  return `${CONVERSATION_ZERO_COMPONENT}_${sequence.toString(10).padStart(CONVERSATION_OFFSET_COMPONENT_PAD, "0")}`;
+};
+
+/**
+ * parses the conversation adapter's decimal offset shape, returning `-1` for the sentinel.
+ */
+export const parseConversationBatchOffset = (offset: string): number | null => {
+  if (offset === SENTINEL_OFFSET) {
+    return -1;
+  }
+  const match = CONVERSATION_BATCH_OFFSET_REGEX.exec(offset);
+  if (match === null) {
+    return null;
+  }
+  const parsed = Number.parseInt(match[1] as string, 10);
+  return Number.isSafeInteger(parsed) ? parsed : null;
+};
+
+const assertBatchSequence = (sequence: number): void => {
+  if (!Number.isSafeInteger(sequence) || sequence < 0) {
+    throw new RangeError("batch sequence must be a non-negative safe integer");
+  }
+};
+
 export const compareOffsets = (a: Offset, b: Offset): -1 | 0 | 1 => {
   const parsedA = parseOffset(a);
   const parsedB = parseOffset(b);
